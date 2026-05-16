@@ -1,0 +1,44 @@
+# --- 个人/敏感数据（千万别提交）---
+portfolio.json
+data/
+charts/
+*.bak
+*.bak_*
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+ENV/
+.python-version
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+
+# --- 测试 / 类型检查 / 覆盖率 ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Streamlit ---
+.streamlit/secrets.toml
+
+# --- 编辑器 / IDE ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# --- 系统 ---
+.DS_Store
+Thumbs.db

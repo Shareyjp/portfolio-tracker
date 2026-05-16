@@ -1,0 +1,4 @@
+-r requirements.txt
+streamlit>=1.30.0
+streamlit-autorefresh>=1.0.1
+

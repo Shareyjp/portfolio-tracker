@@ -1,0 +1,17 @@
+{
+  "cash": 0,
+  "positions": [
+    { "exchange": "SH", "code": "588200", "name": "科创芯片ETF", "shares": 0, "cost": null },
+    { "exchange": "SZ", "code": "159338", "name": "中证A500ETF", "shares": 0, "cost": null },
+    { "exchange": "SZ", "code": "159935", "name": "中证500ETF", "shares": 0, "cost": null },
+    { "exchange": "SZ", "code": "159852", "name": "软件ETF", "shares": 0, "cost": null },
+    { "exchange": "SH", "code": "516020", "name": "化工ETF", "shares": 0, "cost": null },
+    { "exchange": "SH", "code": "588710", "name": "科创半导体设备ETF", "shares": 0, "cost": null },
+    { "exchange": "SH", "code": "512660", "name": "军工ETF", "shares": 0, "cost": null },
+    { "exchange": "SZ", "code": "159206", "name": "卫星ETF", "shares": 0, "cost": null }
+  ],
+  "off_positions": [
+    { "code": "161725", "name": "场外示例A", "shares": 0, "cost": null, "daily_add": 100 },
+    { "code": "163406", "name": "场外示例B", "shares": 0, "cost": null, "weekly_add": 300, "weekly_day": "Thu", "skip_auto_add_trade_dates": ["2026-04-02"] }
+  ]
+}
