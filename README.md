@@ -207,6 +207,12 @@ This project is provided for educational and personal use only. It is **not fina
 - 新功能：建议先开 Issue 讨论一下方向再写代码。
 - 代码风格：尽量保持现有风格；不引入不必要的依赖。
 
+## 社区讨论 / Community
+
+本项目在 [LINUX DO](https://linux.do) 社区开源推广，欢迎佬友们到讨论帖交流、反馈、提建议：
+
+> 讨论帖链接：发布后更新（待补充）
+
 ## License
 
 [MIT](./LICENSE) © 2026 Kun Wu
