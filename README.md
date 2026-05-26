@@ -211,7 +211,7 @@ This project is provided for educational and personal use only. It is **not fina
 
 本项目在 [LINUX DO](https://linux.do) 社区开源推广，欢迎佬友们到讨论帖交流、反馈、提建议：
 
-> 讨论帖链接：发布后更新（待补充）
+> 讨论帖：[https://linux.do/t/topic/2248259](https://linux.do/t/topic/2248259)
 
 ## License
 
