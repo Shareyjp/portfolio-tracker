@@ -57,7 +57,9 @@ python pt.py watch --config portfolio.json --interval 5 --provider auto --log da
 - 标题汇总展示现金/总资产/`TotalPnL`/`DayPnL`
 - 若开启了 `--benchmark`（默认 `SH000001`），会展示指数：点位、实时涨跌、`O/H/L`
 
-如果你有场外基金，也可以在配置里加 `off_positions`。终端会附加展示场外估值（`OFxxxxxx`），并在标题里显示 `Off(est)`、`OffPnL`、`OffDay`。
+如果你有场外基金，也可以在配置里加 `off_positions`。终端会附加展示场外基金（`OFxxxxxx`），并在标题里显示 `Off(est)`（盘中估值）、`Off(nav)`（确认净值）或 `Off(mix)`（混合来源），以及 `OffPnL`、`OffDay`。
+
+场外基金优先使用新浪盘中估值；新浪未覆盖或非当日数据时，自动回退东财最新确认净值。QDII 等不提供盘中估值的基金通常会触发回退，因此组合汇总可能显示 `Off(mix)`。
 
 如果你不想频繁改 `portfolio.json`，也可以临时覆盖现金：
 

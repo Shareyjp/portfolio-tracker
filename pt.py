@@ -470,6 +470,81 @@ def fetch_quotes(
         return {}, "auto 拉取失败；" + "；".join(errs)
 
 
+def fetch_off_quotes_sina(
+    off_positions: Iterable[OffPosition],
+) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+    positions = list(off_positions)
+    out: Dict[str, Dict[str, Any]] = {}
+    errs: List[str] = []
+    valid_positions = [
+        p
+        for p in positions
+        if len(str(p.code or "").strip()) == 6 and str(p.code).isdigit()
+    ]
+    if not valid_positions:
+        return out, errs
+
+    url = "https://hq.sinajs.cn/list=" + ",".join(
+        f"fu_{str(p.code).strip()}" for p in valid_positions
+    )
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Referer": "https://finance.sina.com.cn/",
+    }
+    try:
+        r = requests.get(url, headers=headers, timeout=10)
+        r.raise_for_status()
+        text = r.content.decode("gb18030", errors="replace")
+    except Exception as e:
+        return out, [f"新浪基金估值拉取失败：{e}"]
+
+    raw_by_code = {
+        code: raw
+        for code, raw in re.findall(
+            r'var\s+hq_str_fu_(\d{6})="([^"]*)"\s*;?', text
+        )
+    }
+    today_cn = _now_cn().date().isoformat()
+    for p in valid_positions:
+        code = str(p.code).strip()
+        raw = raw_by_code.get(code, "").strip()
+        if not raw:
+            errs.append(f"{code}: 新浪未提供盘中估值")
+            continue
+        parts = [part.strip() for part in raw.split(",")]
+        if len(parts) < 8:
+            errs.append(f"{code}: 新浪估值返回字段不足")
+            continue
+
+        est_price = _to_float(parts[2])
+        nav_price = _to_float(parts[3])
+        acc_nav = _to_float(parts[4])
+        pct = _to_float(parts[6])
+        est_date = parts[7]
+        if est_price is None or est_date != today_cn:
+            errs.append(f"{code}: 新浪估值不是当日数据")
+            continue
+        if pct is None and nav_price not in {None, 0}:
+            pct = (est_price / nav_price - 1) * 100
+
+        est_clock = parts[1] if len(parts) > 1 else ""
+        out[p.symbol] = {
+            "provider": "sina_fund_quote",
+            "code": code,
+            "name": (p.name or "").strip() or parts[0] or code,
+            "price": est_price,
+            "pct": pct,
+            "change": (est_price - nav_price) if nav_price is not None else None,
+            "preclose": nav_price,
+            "price_source": "estimate_sina",
+            "acc_nav": acc_nav,
+            "estimate_time": f"{est_date} {est_clock}".strip(),
+            "jzrq": None,
+        }
+
+    return out, errs
+
+
 def fetch_off_quotes_eastmoney(
     off_positions: Iterable[OffPosition],
 ) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
@@ -486,9 +561,38 @@ def fetch_off_quotes_eastmoney(
         fund_code: str,
     ) -> Tuple[Optional[float], Optional[float], Optional[str], Optional[float]]:
         """
-        Best-effort: fetch latest confirmed unit/cumulative nav from F10 history API.
+        Best-effort: fetch latest confirmed unit/cumulative NAV.
         Returns: (unit_nav, acc_nav, nav_date, prev_unit_nav)
         """
+        # The legacy F10DataApi endpoint started returning an empty assignment in
+        # July 2026. Prefer the replacement JSON endpoint and retain the HTML
+        # parser below only as a compatibility fallback.
+        api_url = "https://api.fund.eastmoney.com/f10/lsjz"
+        api_params = {
+            "fundCode": fund_code,
+            "pageIndex": 1,
+            "pageSize": 2,
+            "startDate": "",
+            "endDate": "",
+        }
+        try:
+            r = requests.get(api_url, params=api_params, headers=headers, timeout=10)
+            r.raise_for_status()
+            payload = r.json()
+            rows = ((payload.get("Data") or {}).get("LSJZList") or [])
+            if rows:
+                latest = rows[0] if isinstance(rows[0], dict) else {}
+                unit = _to_float(latest.get("DWJZ"))
+                if unit is not None:
+                    acc = _to_float(latest.get("LJJZ"))
+                    nav_date = str(latest.get("FSRQ") or "").strip() or None
+                    prev_unit = None
+                    if len(rows) > 1 and isinstance(rows[1], dict):
+                        prev_unit = _to_float(rows[1].get("DWJZ"))
+                    return unit, acc, nav_date, prev_unit
+        except Exception:
+            pass
+
         url = "https://fund.eastmoney.com/f10/F10DataApi.aspx"
         params = {
             "type": "lsjz",
@@ -543,6 +647,8 @@ def fetch_off_quotes_eastmoney(
         try:
             r = requests.get(url, headers=headers, timeout=10)
             r.raise_for_status()
+            if "<html" in r.text[:500].lower():
+                raise ValueError("基金盘中估值接口已下线（返回 HTML 页面）")
             payload = _parse_json_maybe_assignment(r.text)
             if not isinstance(payload, dict):
                 raise ValueError("返回格式异常")
@@ -632,8 +738,14 @@ def fetch_off_quotes(
     if not positions:
         return {}, None
 
-    # 目前场外估值仅接 Eastmoney 基金估值接口；provider 参数保留用于后续扩展。
-    out, errs = fetch_off_quotes_eastmoney(positions)
+    # 新浪提供盘中估值；缺失的基金（常见于 QDII）回退东财确认净值。
+    out, _ = fetch_off_quotes_sina(positions)
+    missing = [p for p in positions if p.symbol not in out]
+    errs: List[str] = []
+    if missing:
+        nav_out, nav_errs = fetch_off_quotes_eastmoney(missing)
+        out.update(nav_out)
+        errs.extend(nav_errs)
     if errs and not out:
         head = "；".join(errs[:2])
         return {}, f"场外估值拉取失败：{head}"
@@ -715,6 +827,8 @@ def attach_off_snapshot(
                 "ma30": None,
                 "weight": None,
                 "is_off": True,
+                "price_source": q.get("price_source"),
+                "nav_date": q.get("jzrq"),
             }
         )
 
@@ -1477,6 +1591,22 @@ def _fmt_signed(x: Optional[float], digits: int = 2) -> str:
     return f"{x:+.{digits}f}"
 
 
+def _off_value_label(rows: Iterable[Dict[str, Any]]) -> str:
+    sources = [
+        str(row.get("price_source") or "").strip()
+        for row in rows
+        if _to_float(row.get("price")) is not None
+    ]
+    if not sources:
+        return "Off(nav)"
+    estimate_flags = [source.startswith("estimate") for source in sources]
+    if all(estimate_flags):
+        return "Off(est)"
+    if any(estimate_flags):
+        return "Off(mix)"
+    return "Off(nav)"
+
+
 def _tier_text_588710(
     rows: Iterable[Dict[str, Any]],
     daily_records: Optional[List[Dict[str, Any]]] = None,
@@ -2195,10 +2325,11 @@ def render_table(
         off_total_pnl_pct = _to_float(snapshot.get("off_total_pnl_pct"))
         off_day_pnl = _to_float(snapshot.get("off_day_pnl"))
         off_day_pnl_pct = _to_float(snapshot.get("off_day_pnl_pct"))
+        off_value_label = _off_value_label(off_rows)
         toff = _new_table(f"Portfolio @ {snapshot['ts']}")
         _add_rows(toff, off_rows)
         toff.caption = (
-            f"Off(est): {_fmt_num(off_total_value, 2)}"
+            f"{off_value_label}: {_fmt_num(off_total_value, 2)}"
             f"   OffPnL={_fmt_signed(off_total_pnl, 2)} ({_fmt_pct(off_total_pnl_pct)})"
             f"   OffDay={_fmt_signed(off_day_pnl, 2)} ({_fmt_pct(off_day_pnl_pct)})"
         )
@@ -2551,8 +2682,9 @@ def cmd_close(args: argparse.Namespace) -> int:
             f"-> {out_path}"
         )
         if off_total_value is not None and off_total_value > 0:
+            off_value_label = _off_value_label(record.get("off_rows") or [])
             console.print(
-                f"[dim]场外估值  Off(est)={_f2(off_total_value)}  "
+                f"[dim]场外估值  {off_value_label}={_f2(off_total_value)}  "
                 f"OffPnL={_fs(off_total_pnl)} ({_fp(off_total_pnl_pct)})[/dim]"
             )
 
@@ -2610,6 +2742,7 @@ def cmd_daily(args: argparse.Namespace) -> int:
         off_tv = _to_float(r.get("off_total_value"))
         off_pnl = _to_float(r.get("off_total_pnl"))
         off_pnl_pct = _to_float(r.get("off_total_pnl_pct"))
+        off_value_label = _off_value_label(r.get("off_rows") or [])
         console.print(
             f"{td}  total={_fmt_num(tv, 2)}  "
             f"DayPnL={_fmt_signed(day_pnl, 2)} ({_fmt_pct(day_pnl_pct)})  "
@@ -2617,7 +2750,7 @@ def cmd_daily(args: argparse.Namespace) -> int:
             + (
                 ""
                 if off_tv is None or off_tv <= 0
-                else f"  Off(est)={_fmt_num(off_tv, 2)} OffPnL={_fmt_signed(off_pnl, 2)} ({_fmt_pct(off_pnl_pct)})"
+                else f"  {off_value_label}={_fmt_num(off_tv, 2)} OffPnL={_fmt_signed(off_pnl, 2)} ({_fmt_pct(off_pnl_pct)})"
             )
         )
 
