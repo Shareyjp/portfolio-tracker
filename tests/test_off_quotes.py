@@ -75,3 +75,31 @@ class OffQuoteTests(TestCase):
         self.assertEqual(pt._off_value_label([estimate]), "Off(est)")
         self.assertEqual(pt._off_value_label([nav]), "Off(nav)")
         self.assertEqual(pt._off_value_label([estimate, nav]), "Off(mix)")
+
+    def test_fund_nav_history_computes_moving_averages(self) -> None:
+        points = ",".join(
+            '{"x": %d, "y": %.3f, "unitMoney": ""}'
+            % (1735689600000 + i * 86400000, 1.0 + i * 0.01)
+            for i in range(40)
+        )
+        response = _Response(f"var Data_netWorthTrend = [{points}];")
+        position = pt.OffPosition(code="002834", shares=100)
+
+        pt._OFF_NAV_HISTORY_CACHE.clear()
+        with patch.object(pt.requests, "get", return_value=response):
+            mas, errors = pt._compute_off_mas(
+                [position],
+                {
+                    position.symbol: {
+                        "price": 1.50,
+                        "price_source": "estimate",
+                    }
+                },
+            )
+
+        self.assertEqual(errors, [])
+        self.assertAlmostEqual(mas[position.symbol]["ma5"], 1.40, places=6)
+        self.assertAlmostEqual(mas[position.symbol]["ma10"], 1.365, places=6)
+        self.assertAlmostEqual(
+            mas[position.symbol]["ma30"], 1.2583333333, places=6
+        )

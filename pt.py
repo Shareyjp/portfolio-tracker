@@ -756,7 +756,10 @@ def fetch_off_quotes(
 
 
 def attach_off_snapshot(
-    snapshot: Dict[str, Any], cfg: PortfolioConfig, off_quotes: Dict[str, Dict[str, Any]]
+    snapshot: Dict[str, Any],
+    cfg: PortfolioConfig,
+    off_quotes: Dict[str, Dict[str, Any]],
+    off_ma_by_symbol: Optional[Dict[str, Dict[str, Optional[float]]]] = None,
 ) -> Dict[str, Any]:
     off_rows: List[Dict[str, Any]] = []
     off_total_value = 0.0
@@ -769,6 +772,7 @@ def attach_off_snapshot(
 
     for p in cfg.off_positions:
         q = off_quotes.get(p.symbol, {})
+        ma = (off_ma_by_symbol or {}).get(p.symbol) or {}
         price = _to_float(q.get("price"))
         preclose = _to_float(q.get("preclose"))
         config_name = (p.name or "").strip()
@@ -822,9 +826,9 @@ def attach_off_snapshot(
                 "unreal_pnl_pct": unreal_pnl_pct,
                 "day_pnl": day_pnl,
                 "day_pnl_pct": day_pnl_pct,
-                "ma5": None,
-                "ma10": None,
-                "ma30": None,
+                "ma5": _to_float(ma.get("ma5")),
+                "ma10": _to_float(ma.get("ma10")),
+                "ma30": _to_float(ma.get("ma30")),
                 "weight": None,
                 "is_off": True,
                 "price_source": q.get("price_source"),
@@ -2180,6 +2184,146 @@ def _sma(values: List[float], window: int) -> Optional[float]:
     return sum(tail) / float(window)
 
 
+# Fund NAV history is shared by close/watch calls in one process. A short
+# cache keeps live watch mode from requesting the same seven funds every tick.
+_OFF_NAV_HISTORY_CACHE: Dict[
+    str, Tuple[float, List[Tuple[str, float]], Optional[str]]
+] = {}
+_OFF_NAV_HISTORY_CACHE_TTL_SEC = 6 * 60 * 60
+
+
+def _fund_nav_history_from_pingzhongdata(
+    fund_code: str, *, limit: int = 120
+) -> List[Tuple[str, float]]:
+    """Fetch confirmed unit-NAV history from Eastmoney's public fund JS page."""
+    code = str(fund_code or "").strip()
+    if len(code) != 6 or not code.isdigit():
+        raise ValueError(f"基金代码必须是6位数字：{fund_code}")
+
+    url = f"https://fund.eastmoney.com/pingzhongdata/{code}.js"
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Referer": "https://fund.eastmoney.com/",
+    }
+    # The version query reduces stale CDN responses while still allowing the
+    # caller-level cache above to control refresh frequency.
+    r = requests.get(
+        url,
+        params={"v": int(time.time())},
+        headers=headers,
+        timeout=10,
+    )
+    r.raise_for_status()
+    text = r.content.decode("utf-8", errors="replace")
+
+    # Data_netWorthTrend is an array of {x: epoch-ms, y: unit NAV}. A non-greedy
+    # match stops at the assignment terminator and avoids parsing unrelated JS.
+    m = re.search(
+        r"var\s+Data_netWorthTrend\s*=\s*(\[.*?\])\s*;",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if not m:
+        raise ValueError("基金历史净值字段 Data_netWorthTrend 不存在")
+    try:
+        raw_rows = json.loads(m.group(1))
+    except Exception as e:
+        raise ValueError(f"基金历史净值解析失败：{e}") from e
+
+    out_by_date: Dict[str, float] = {}
+    for item in raw_rows if isinstance(raw_rows, list) else []:
+        if not isinstance(item, dict):
+            continue
+        nav = _to_float(item.get("y"))
+        stamp = _to_float(item.get("x"))
+        if nav is None or stamp is None or nav <= 0:
+            continue
+        try:
+            tz = ZoneInfo("Asia/Shanghai") if ZoneInfo is not None else None
+            td = datetime.fromtimestamp(float(stamp) / 1000.0, tz=tz).date().isoformat()
+        except Exception:
+            continue
+        out_by_date[td] = float(nav)
+
+    rows = sorted(out_by_date.items())
+    if limit > 0:
+        rows = rows[-int(limit) :]
+    if not rows:
+        raise ValueError("基金历史净值为空")
+    return rows
+
+
+def _fetch_off_nav_history(
+    position: OffPosition, *, limit: int = 120
+) -> Tuple[List[Tuple[str, float]], Optional[str]]:
+    """Return cached fund NAV history and a non-fatal error message."""
+    code = str(position.code or "").strip()
+    now = time.time()
+    cached = _OFF_NAV_HISTORY_CACHE.get(code)
+    if cached is not None:
+        ts, rows, err = cached
+        if now - ts <= _OFF_NAV_HISTORY_CACHE_TTL_SEC:
+            return rows[-limit:] if limit > 0 else list(rows), err
+
+    try:
+        rows = _fund_nav_history_from_pingzhongdata(code, limit=max(120, limit))
+        err = None
+    except Exception as e:
+        rows = []
+        err = f"{code}: 场外历史净值拉取失败：{e}"
+    _OFF_NAV_HISTORY_CACHE[code] = (now, rows, err)
+    return rows[-limit:] if limit > 0 else list(rows), err
+
+
+def _compute_off_mas(
+    off_positions: Iterable[OffPosition],
+    off_quotes: Dict[str, Dict[str, Any]],
+    *,
+    limit: int = 120,
+) -> Tuple[Dict[str, Dict[str, Optional[float]]], List[str]]:
+    """Compute MA5/10/30 for off-exchange funds from unit-NAV history."""
+    out: Dict[str, Dict[str, Optional[float]]] = {}
+    errors: List[str] = []
+    for p in off_positions:
+        history, err = _fetch_off_nav_history(p, limit=limit)
+        if err:
+            errors.append(err)
+        q = off_quotes.get(p.symbol, {}) or {}
+        price = _to_float(q.get("price"))
+        if not history and price is None:
+            out[p.symbol] = {"ma5": None, "ma10": None, "ma30": None}
+            continue
+
+        series = list(history)
+        if price is not None:
+            source = str(q.get("price_source") or "")
+            # Intraday estimate belongs to today; confirmed NAV belongs to its
+            # disclosed NAV date. Replace a same-day point, otherwise append.
+            asof = (
+                _now_cn().date().isoformat()
+                if source.startswith("estimate")
+                else str(q.get("jzrq") or "").strip()
+            )
+            if not asof:
+                asof = _now_cn().date().isoformat()
+            if series and series[-1][0] == asof:
+                series[-1] = (asof, float(price))
+            elif not series or asof > series[-1][0]:
+                series.append((asof, float(price)))
+            else:
+                # A stale confirmed quote should still represent the latest
+                # point available, without reordering historical observations.
+                series[-1] = (series[-1][0], float(price))
+
+        values = [value for _td, value in series]
+        out[p.symbol] = {
+            "ma5": _sma(values, 5),
+            "ma10": _sma(values, 10),
+            "ma30": _sma(values, 30),
+        }
+    return out, errors
+
+
 def append_daily_log(out_path: Path, record: Dict[str, Any], *, force: bool) -> bool:
     ensure_parent(out_path)
     if out_path.exists() and not force:
@@ -2337,11 +2481,17 @@ def render_table(
         off_err = str(snapshot.get("off_error") or "").strip()
         if off_err:
             toff.caption += f"   OffWarn: {off_err}"
+        off_ma_err = str(snapshot.get("off_ma_error") or "").strip()
+        if off_ma_err:
+            toff.caption += f"   OffMAWarn: {off_ma_err}"
         return Group(t, toff)
 
     off_err = str(snapshot.get("off_error") or "").strip()
     if off_err:
         t.caption += f"   OffWarn: {off_err}"
+    off_ma_err = str(snapshot.get("off_ma_error") or "").strip()
+    if off_ma_err:
+        t.caption += f"   OffMAWarn: {off_ma_err}"
     return t
 
 
@@ -2449,9 +2599,14 @@ def cmd_close(args: argparse.Namespace) -> int:
     off_err: Optional[str] = None
     if cfg.off_positions:
         off_quotes, off_err = fetch_off_quotes(cfg.off_positions, provider=args.provider)
-        attach_off_snapshot(snapshot, cfg, off_quotes)
+        off_ma_by_symbol, off_ma_errors = _compute_off_mas(
+            cfg.off_positions, off_quotes, limit=120
+        )
+        attach_off_snapshot(snapshot, cfg, off_quotes, off_ma_by_symbol)
         if off_err:
             snapshot["off_error"] = off_err
+        if off_ma_errors:
+            snapshot["off_ma_error"] = "; ".join(off_ma_errors[:3])
     provider_used = None
     for q in quotes.values():
         provider_used = q.get("provider")
@@ -2530,7 +2685,9 @@ def cmd_close(args: argparse.Namespace) -> int:
     should_update = False
     if existing_record is not None and not bool(args.force):
         prev_ma_by_symbol: Dict[str, Dict[str, Optional[float]]] = {}
-        for rr in existing_record.get("rows") or []:
+        previous_rows = list(existing_record.get("rows") or [])
+        previous_rows.extend(list(existing_record.get("off_rows") or []))
+        for rr in previous_rows:
             if not isinstance(rr, dict):
                 continue
             sym = str(rr.get("symbol") or "").strip()
@@ -2544,7 +2701,9 @@ def cmd_close(args: argparse.Namespace) -> int:
                 "amount": _to_float(rr.get("amount")),
             }
 
-        for rr in rows:
+        current_ma_rows = list(rows)
+        current_ma_rows.extend(list(snapshot.get("off_rows") or []))
+        for rr in current_ma_rows:
             if not isinstance(rr, dict):
                 continue
             sym = str(rr.get("symbol") or "").strip()
@@ -3234,9 +3393,14 @@ def cmd_watch(args: argparse.Namespace) -> int:
         snapshot = compute_snapshot(cfg, quotes)
         if cfg.off_positions:
             off_quotes, off_err = fetch_off_quotes(cfg.off_positions, provider=args.provider)
-            attach_off_snapshot(snapshot, cfg, off_quotes)
+            off_ma_by_symbol, off_ma_errors = _compute_off_mas(
+                cfg.off_positions, off_quotes, limit=120
+            )
+            attach_off_snapshot(snapshot, cfg, off_quotes, off_ma_by_symbol)
             if off_err:
                 snapshot["off_error"] = off_err
+            if off_ma_errors:
+                snapshot["off_ma_error"] = "; ".join(off_ma_errors[:3])
         if benchmark_pos is not None:
             bq = quotes.get(benchmark_pos.symbol, {})
             snapshot["benchmark"] = {
