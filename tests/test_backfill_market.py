@@ -159,7 +159,8 @@ class BackfillTests(unittest.TestCase):
         backup = backfill.write_records(self.path, original, [], updates)
         self.assertEqual(backup.read_bytes(), original)
         self.assertTrue(self.path.read_bytes().startswith(prefix))
-        self.assertFalse(self.path.read_bytes().endswith(b"\n"))
+        self.assertTrue(self.path.read_bytes().startswith(original))
+        self.assertTrue(self.path.read_bytes().endswith(b"\n"))
         self.assertEqual(self.old["missing_nav_symbols"], [self.position.symbol])
 
     def test_concurrent_edit_is_preserved(self):

@@ -192,14 +192,17 @@ class RecordkeepingTests(unittest.TestCase):
             {'code': '002834', 'shares': 100, 'cost': 1, 'daily_add': 100}]}))
         original = config.read_bytes()
         quotes = {'OF002834': {'price': 1}}
-        done, warns, error = pt.apply_off_auto_adds(config, quotes, '2026-11-04')
+        with patch.object(pt.market_calendar, 'latest_completed_day', return_value='2026-11-04'):
+            done, warns, error = pt.apply_off_auto_adds(config, quotes, '2026-11-04')
         self.assertIsNone(error)
         self.assertEqual(len(done), 1)
-        self.assertEqual(json.loads(config.read_text())['off_positions'][0]['shares'], 200)
+        self.assertEqual(json.loads(config.read_text())['off_positions'][0]['shares'], 100)
+        self.assertEqual(len(json.loads(config.read_text())['_plans']), 1)
         files = list((self.root / 'backups').rglob('portfolio.json'))
         self.assertEqual(len(files), 1)
         self.assertEqual(files[0].read_bytes(), original)
-        self.assertEqual(pt.apply_off_auto_adds(config, quotes, '2026-11-04')[0], [])
+        with patch.object(pt.market_calendar, 'latest_completed_day', return_value='2026-11-04'):
+            self.assertEqual(pt.apply_off_auto_adds(config, quotes, '2026-11-04')[0], [])
         self.assertEqual(len(list((self.root / 'backups').rglob('portfolio.json'))), 1)
 
     def run_close(self, *extra):
@@ -211,8 +214,9 @@ class RecordkeepingTests(unittest.TestCase):
                                            '--no-apply-off-add', *extra])
         now = datetime(2026, 11, 4, 16, tzinfo=timezone(timedelta(hours=8)))
         with patch.object(pt, '_now_cn', return_value=now), \
+                patch.object(pt.market_calendar, 'latest_completed_day', return_value='2026-11-04'), \
                 patch.object(pt, 'fetch_quotes', return_value=(
-                    {'SZ159928': {'price': 3, 'preclose': 2}}, None)), \
+                    {'SZ159928': {'price': 3, 'preclose': 2, 'quote_time': '2026-11-04T15:00:00+08:00'}}, None)), \
                 patch.object(pt, 'fetch_kline', side_effect=AssertionError('unexpected network')):
             self.assertEqual(pt.cmd_close(args), 0)
 

@@ -1,0 +1,8 @@
+entity_type,entity_id,as_of,metric,value,source,basis,frequency,currency,observed_at
+index,DEMO_INDEX_A,2025-01-31,pe_ttm,10,fictional-demo,aggregate_ttm,monthly,CNY,
+index,DEMO_INDEX_A,2025-02-28,pe_ttm,11,fictional-demo,aggregate_ttm,monthly,CNY,
+index,DEMO_INDEX_A,2025-02-28,pb,1.1,fictional-demo,aggregate_net_assets,monthly,CNY,
+index,DEMO_INDEX_A,2025-02-28,index_dividend_yield,4.5,fictional-demo,trailing_12m_cash_dividends,monthly,CNY,
+etf,SH512890,2025-02-28,price,2.02,fictional-demo,close,daily,CNY,2025-02-28T15:00:00+08:00
+etf,SH512890,2025-02-28,unit_nav,2,fictional-demo,unit_nav,daily,CNY,
+etf,SH512890,2025-02-28,distribution_per_share,0.05,fictional-demo,cash_per_share,event,CNY,

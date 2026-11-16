@@ -30,7 +30,7 @@ case "$choice" in
     DAILY="${DAILY:-data/daily.jsonl}"
     CASH="${CASH:-}"
     if [[ "${CHECK_CLOSE:-1}" != "0" ]]; then
-      python check_close_log.py --file "$DAILY" --benchmark "$BENCHMARK" --provider auto || true
+      python check_close_log.py --config "$CONFIG" --file "$DAILY" --benchmark "$BENCHMARK" --provider auto || true
     fi
     extra=()
     if [[ -n "${CASH}" ]]; then
@@ -45,7 +45,7 @@ case "$choice" in
     DAILY="${DAILY:-data/daily.jsonl}"
     CASH="${CASH:-}"
     if [[ "${CHECK_CLOSE:-1}" != "0" ]]; then
-      python check_close_log.py --file "$DAILY" --benchmark "$BENCHMARK" --provider "$PROVIDER" || true
+      python check_close_log.py --config "$CONFIG" --file "$DAILY" --benchmark "$BENCHMARK" --provider "$PROVIDER" || true
     fi
     extra=()
     if [[ -n "${CASH}" ]]; then
@@ -78,7 +78,6 @@ case "$choice" in
     ;;
   6)
     python record_tools.py report --config "$CONFIG"
-    echo "[INFO] 总览：$SCRIPT_DIR/reports/overview.md"
     ;;
   q|Q)
     exit 0

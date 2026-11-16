@@ -1,0 +1,7 @@
+etf,as_of,kind,holding_id,weight_pct,source
+SH512890,2025-03-31,holding,DEMO_STOCK_A,10,fictional-demo
+SH512890,2025-03-31,holding,DEMO_STOCK_B,20,fictional-demo
+SH515180,2025-03-31,holding,DEMO_STOCK_A,15,fictional-demo
+SH515180,2025-03-31,holding,DEMO_STOCK_C,25,fictional-demo
+SH512890,2025-03-31,sector,演示行业甲,30,fictional-demo
+SH515180,2025-03-31,sector,演示行业甲,40,fictional-demo

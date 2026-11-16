@@ -151,6 +151,7 @@ for r in table_rows:
         "代码": r["symbol"],
         "名称": r.get("name") or "",
         "价格": r.get("price"),
+        "数据日期/时间": r.get("quote_time") or r.get("estimate_time") or r.get("nav_date"),
         "涨跌幅%": r.get("pct"),
         "份额": r.get("shares"),
         "市值": r.get("position_value"),
@@ -158,7 +159,7 @@ for r in table_rows:
         "浮盈亏": r.get("unreal_pnl"),
         "浮盈亏%": r.get("unreal_pnl_pct"),
     }
-    if r["symbol"] in MA60_REFERENCE_SYMBOLS:
+    if r.get("reference_group", r["symbol"] in MA60_REFERENCE_SYMBOLS):
         item.update({
             "MA60-3%": r.get("ma60_lower"),
             "MA60": r.get("ma60"),
@@ -180,13 +181,17 @@ bm_name = bm.get("name") or bm.get("symbol") or "IDX"
 off_total_value = snapshot.get("off_total_value")
 
 col1, col2, col3, col4, col5, col6, col7 = st.columns(7)
-col1.metric("场内资产", f"{snapshot['total_value']:.2f}")
+col1.metric("场内资产", "未知" if snapshot["total_value"] is None else f"{snapshot['total_value']:.2f}")
 col2.metric("现金", f"{snapshot['cash']:.2f}")
 col3.metric("账面浮盈亏", _fmt_signed(total_pnl), _fmt_pct(total_pnl_pct))
 col4.metric("当日持仓估算", _fmt_signed(day_pnl), _fmt_pct(day_pnl_pct))
 col5.metric(str(bm_name), "-" if bm_price is None else f"{float(bm_price):.2f}", _fmt_pct(bm_pct))
 col6.metric(_off_value_label(snapshot.get("off_rows") or []), "-" if off_total_value is None else f"{float(off_total_value):.2f}")
-col7.metric("行情时间", snapshot["ts"])
+col7.metric("刷新时间", snapshot["ts"])
+if snapshot.get('missing_price_symbols'):
+    st.warning('持仓行情缺失：' + ', '.join(snapshot['missing_price_symbols']) + f"。已取得报价部分的资产为 {snapshot['known_total_value']:.2f} 元。")
+if snapshot.get('off_missing_price_symbols'):
+    st.warning('场外行情缺失：' + ', '.join(snapshot['off_missing_price_symbols']))
 
 st.subheader("持仓与观察")
 if not df.empty:
@@ -197,7 +202,7 @@ if reference_rows:
     st.dataframe(ref_df, width="stretch", hide_index=True)
     st.caption("前复权最近60个完整交易日；盘中不含当日。仅作价格参考。")
     unavailable = [r["symbol"] for r in snapshot["rows"]
-                   if r["symbol"] in MA60_REFERENCE_SYMBOLS and r.get("ma60") is None]
+                   if r.get("reference_group", r["symbol"] in MA60_REFERENCE_SYMBOLS) and r.get("ma60") is None]
     if unavailable:
         st.caption("数据不足或不可用：" + ", ".join(unavailable))
 

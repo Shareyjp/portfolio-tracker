@@ -13,6 +13,7 @@ import tempfile
 import requests
 
 import pt
+import market_calendar
 import record_store
 
 
@@ -167,6 +168,48 @@ def repair_missing_nav(records, positions, nav_histories, timestamp):
     return updates
 
 
+def repair_account_nav(records, nav_histories, timestamp):
+    """Revalue only recorded historical shares; confirmation never changes holdings."""
+    updates = {}
+    for record in records:
+        if record.get('market_data_only') is True:
+            continue
+        day = record['trade_date']
+        quotes, positions, changed = {}, [], set()
+        for row in record.get('off_rows', []):
+            if not record_store.finite_number(row.get('shares')):
+                raise ValueError(f'{day} 缺少真实历史份额，不能修订账户净值')
+            symbol = row['symbol']
+            positions.append(pt.OffPosition(symbol[2:], float(row['shares']), row.get('cost'), row.get('name')))
+            quote = {**row, 'jzrq': row.get('nav_date')}
+            history = nav_histories.get(symbol, [])
+            if symbol in record.get('missing_nav_symbols', []) and day in dict(history):
+                point = market_row(positions[-1], history, day, 'nav_history')
+                quote.update(point)
+                quote.update(jzrq=day, price_source='nav_history')
+                changed.add(symbol)
+            quotes[symbol] = quote
+        if not changed:
+            continue
+        calculated = {}
+        pt.attach_off_snapshot(calculated, pt.PortfolioConfig(0, [], positions), quotes)
+        new_rows = []
+        for old, current in zip(record.get('off_rows', []), calculated['off_rows']):
+            if old['symbol'] in changed:
+                new_rows.append({**old, **{k: current[k] for k in (
+                    'price', 'preclose', 'pct', 'change', 'price_source', 'nav_date',
+                    'position_value', 'unreal_pnl', 'unreal_pnl_pct', 'day_pnl', 'day_pnl_pct')},
+                    **{k: quotes[old['symbol']][k] for k in ('ma5', 'ma10', 'ma30')},
+                    'estimate_time': None, 'provider': 'nav_history',
+                    'received_at': timestamp, 'valuation_status': 'confirmed'})
+            else:
+                new_rows.append(dict(old))
+        updates[day] = {**record, **{k: v for k, v in calculated.items() if k != 'off_rows'},
+                        'off_rows': new_rows, 'nav_backfilled_at': timestamp,
+                        'missing_nav_symbols': [s for s in record['missing_nav_symbols'] if s not in changed]}
+    return updates
+
+
 def build_records(cfg, histories, nav_histories, trade_dates, timestamp):
     records = []
     for day in trade_dates:
@@ -189,7 +232,7 @@ def build_records(cfg, histories, nav_histories, trade_dates, timestamp):
         records.append({
             "v": 1, "trade_date": day, "ts": timestamp,
             "provider_requested": "historical", "provider_used": "historical",
-            "market_data_only": True, "price_adjustment": "none",
+            "market_data_only": True, "price_adjustment": "none", "account_id": cfg.account_id,
             "note": "仅补录历史行情及确认净值；历史持仓、现金、盈亏未知，未补记定投。",
             "cash": None, "total_value": None, "day_pnl": None,
             "day_pnl_pct": None, "total_pnl": None, "total_pnl_pct": None,
@@ -205,7 +248,7 @@ def write_records(path, original, records, updates=None):
 
 
 def _write_records_locked(path, original, records, updates=None):
-    """Replace repaired lines and append new days, preserving other bytes."""
+    """Append corrected revisions and new days, preserving every original byte."""
     updates = updates or {}
     if not records and not updates:
         return None
@@ -214,28 +257,25 @@ def _write_records_locked(path, original, records, updates=None):
     _, issues = record_store.read_entries(path)
     if issues:
         raise ValueError("先修复损坏记录再补录：" + "; ".join(issues))
-    parts, replaced = [], set()
-    for line in original.splitlines(keepends=True):
-        try:
-            old = pt.decode_daily_record(line.decode())
-        except Exception:
-            parts.append(line)
-            continue
-        day = old.get("trade_date")
-        if day in updates:
-            if day in replaced or old.get("market_data_only") is not True:
-                raise ValueError(f"{day} 并非唯一的市场补录记录，无法安全修补")
-            ending = line[len(line.rstrip(b"\r\n")):]
-            parts.append(pt.encode_daily_record(updates[day], path).encode() + ending)
-            replaced.add(day)
-        else:
-            parts.append(line)
-    if replaced != set(updates):
-        raise ValueError("未找到待修补的原始记录，尚未写入")
-    payload = b"".join(parts)
-    if records:
-        payload += b"\n" if payload and not payload.endswith(b"\n") else b""
-        payload += ("\n".join(pt.encode_daily_record(row, path) for row in records) + "\n").encode()
+    # Corrections are new revisions. Every original source byte remains intact.
+    old_records = record_store.load_records(path)
+    by_date = {r['trade_date']: r for r in old_records}
+    for day, update in updates.items():
+        if day not in by_date or update.get('trade_date') != day:
+            raise ValueError('未找到待修订记录')
+        if update.get('account_id', 'default') != by_date[day].get('account_id', 'default'):
+            raise ValueError('修订账户不一致')
+    new_days = [r['trade_date'] for r in records]
+    if len(new_days) != len(set(new_days)) or set(new_days) & set(by_date):
+        raise ValueError('新增补录包含重复日期；更正必须追加修订')
+    additions = list(updates.values()) + records
+    ids = {r.get('account_id', 'default') for r in old_records + additions}
+    if len(ids) > 1:
+        raise ValueError('不同账户不能共用日志')
+    if not additions:
+        return None
+    payload = original + (b'\n' if original and not original.endswith(b'\n') else b'')
+    payload += ''.join(pt.encode_daily_record(row, path) + '\n' for row in additions).encode()
     if path.read_bytes() != original:
         raise RuntimeError("收盘文件在补录期间发生变化，请重跑")
     backup = record_store.backup_file(path, "before_market_backfill")
@@ -259,6 +299,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="portfolio.json")
     parser.add_argument("--file", default=record_store.DEFAULT_DAILY)
+    parser.add_argument("--start", type=date.fromisoformat, help="扫描起点；默认扫描最早记录之后的全部缺口")
+    parser.add_argument("--repair-account-nav", action="store_true", help="按已记录份额追加确认净值修订，不改当前账户")
     parser.add_argument("--end", type=date.fromisoformat, help="最多补到该日期（含）")
     parser.add_argument("--dry-run", action="store_true", help="获取、检查并预览，不写入")
     args = parser.parse_args()
@@ -267,27 +309,31 @@ def main():
             os.environ.setdefault(name, "/etc/ssl/cert.pem")
     try:
         cfg = pt.load_config(Path(args.config))
-        path = Path(args.file)
+        path = pt.data_path(args.file, cfg.account_id, config_path=args.config)
         original = path.read_bytes()
         existing = pt.load_daily_records(path)
         if not existing:
             raise ValueError("缺少历史收盘记录，无法确定补录起点")
-        start = max(date.fromisoformat(row["trade_date"]) for row in existing) + timedelta(days=1)
+        record_store.require_account(existing, cfg.account_id)
+        start = args.start or min(date.fromisoformat(row['trade_date']) for row in existing) + timedelta(days=1)
         now = pt._now_cn()
-        cutoff = now.date() if now.time() >= pt._CN_MARKET_CLOSE_READY else now.date() - timedelta(days=1)
+        cutoff = date.fromisoformat(market_calendar.completed_cutoff(now))
         end = min(args.end, cutoff) if args.end else cutoff
-        pending = [r for r in existing if r.get("market_data_only") is True
-                   and r.get("missing_nav_symbols") and date.fromisoformat(r["trade_date"]) <= end]
+        pending = [r for r in existing if (r.get("market_data_only") is True or args.repair_account_nav)
+                   and r.get("missing_nav_symbols") and date.fromisoformat(r["trade_date"]) <= end
+                   and (args.start is None or date.fromisoformat(r['trade_date']) >= args.start)]
         days, histories = [], {}
         if start <= end:
             benchmark = pt.Position(exchange="SH", code="000001", shares=0)
-            calendar, source = fetch_history(benchmark)
+            calendar, source = fetch_history(benchmark, limit=max(240, (end - start).days + 60))
             if date.fromisoformat(calendar[0][0]) > start:
                 raise ValueError("指数历史未覆盖补录起点，尚未写入")
-            days = [day for day, _ in calendar if start <= date.fromisoformat(day) <= end]
+            calendar_days = market_calendar.normalize_days(calendar, end.isoformat())
+            recorded = {r['trade_date'] for r in existing}
+            days = [day for day in calendar_days if start <= date.fromisoformat(day) <= end and day not in recorded]
             if any(date.fromisoformat(day).weekday() >= 5 for day in days):
                 raise ValueError("指数日K包含周末，交易日数据需核对")
-            print(f"本地最新={start - timedelta(days=1)}；指数接口最新={calendar[-1][0]}；"
+            print(f"扫描起点={start}；指数接口最新={calendar[-1][0]}；"
                   f"收盘补录截止={end}；来源={source}", flush=True)
         if not days:
             print("指定范围内没有待追加的已收盘交易日。", flush=True)
@@ -308,7 +354,7 @@ def main():
                 required.setdefault(symbol, set()).add(record["trade_date"])
         with ThreadPoolExecutor(max_workers=4) as pool:
             if days:
-                histories = dict(zip((p.symbol for p in cfg.positions), pool.map(fetch_history, cfg.positions)))
+                histories = dict(zip((p.symbol for p in cfg.positions), pool.map(lambda p: fetch_history(p, limit=max(240, (end - start).days + 60)), cfg.positions)))
             nav_results = list(pool.map(lambda symbol: fetch_nav_history(positions[symbol], required[symbol]), required))
         nav_histories = {}
         for symbol, (history, warnings) in zip(required, nav_results):
@@ -323,10 +369,12 @@ def main():
         timestamp = now.isoformat(timespec="seconds")
         records = build_records(cfg, histories, nav_histories, days, timestamp)
         updates = repair_missing_nav(pending, positions, nav_histories, timestamp)
+        if args.repair_account_nav:
+            updates.update(repair_account_nav(pending, nav_histories, timestamp))
         for record in pending:
             day = record["trade_date"]
             if day in updates:
-                count = len(updates[day]["off_rows"]) - len(record.get("off_rows") or [])
+                count = len(record['missing_nav_symbols']) - len(updates[day]['missing_nav_symbols'])
                 print(f"{day}：待回补确认净值 {count} 项；仍缺失 {updates[day]['missing_nav_symbols']}")
         for record in records:
             print(f"{record['trade_date']}：场内 {len(record['rows'])} 项，确认净值 {len(record['off_rows'])} 项；缺失净值 {record['missing_nav_symbols']}")

@@ -9,7 +9,7 @@ import math
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as dt_time, timedelta
 from html.parser import HTMLParser
@@ -18,6 +18,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlencode
 
 import record_store
+import market_calendar
+from asset_snapshot import compute_snapshot, attach_off_snapshot
 
 try:
     import requests
@@ -48,84 +50,8 @@ except Exception:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
 
 
-@dataclass(frozen=True)
-class Position:
-    exchange: str  # SH / SZ
-    code: str  # 6 digits
-    shares: float
-    cost: Optional[float] = None
-    name: Optional[str] = None
-
-    @property
-    def symbol(self) -> str:
-        return f"{self.exchange.upper()}{self.code}"
-
-
-@dataclass(frozen=True)
-class OffPosition:
-    code: str  # 6 digits (fund code)
-    shares: float
-    cost: Optional[float] = None
-    name: Optional[str] = None
-
-    @property
-    def symbol(self) -> str:
-        return f"OF{self.code}"
-
-
-@dataclass(frozen=True)
-class PortfolioConfig:
-    cash: float
-    positions: List[Position]
-    off_positions: List[OffPosition]
-
-
-def _read_json(path: Path) -> Dict[str, Any]:
-    with path.open("r", encoding="utf-8") as f:
-        return json.load(f)
-
-
-def load_config(path: Path) -> PortfolioConfig:
-    raw = _read_json(path)
-    cash = float(raw.get("cash", 0) or 0)
-    positions_raw = raw.get("positions", [])
-    if not isinstance(positions_raw, list) or not positions_raw:
-        raise ValueError("config.positions 不能为空（至少 1 个持仓）")
-
-    positions: List[Position] = []
-    for item in positions_raw:
-        exchange = str(item.get("exchange", "")).upper().strip()
-        code = str(item.get("code", "")).strip()
-        if exchange not in {"SH", "SZ"}:
-            raise ValueError(f"exchange 必须是 SH 或 SZ：{item}")
-        if not (len(code) == 6 and code.isdigit()):
-            raise ValueError(f"code 必须是 6 位数字：{item}")
-        shares = float(item.get("shares", 0) or 0)
-        cost = item.get("cost", None)
-        cost_f = None if cost in (None, "", "null") else float(cost)
-        name = item.get("name", None)
-        positions.append(
-            Position(exchange=exchange, code=code, shares=shares, cost=cost_f, name=name)
-        )
-
-    off_positions_raw = raw.get("off_positions", [])
-    if not isinstance(off_positions_raw, list):
-        raise ValueError("config.off_positions 必须是数组（可留空）")
-
-    off_positions: List[OffPosition] = []
-    for item in off_positions_raw:
-        code = str(item.get("code", "")).strip()
-        if not (len(code) == 6 and code.isdigit()):
-            raise ValueError(f"off_positions.code 必须是 6 位数字：{item}")
-        shares = float(item.get("shares", 0) or 0)
-        cost = item.get("cost", None)
-        cost_f = None if cost in (None, "", "null") else float(cost)
-        name = item.get("name", None)
-        off_positions.append(
-            OffPosition(code=code, shares=shares, cost=cost_f, name=name)
-        )
-
-    return PortfolioConfig(cash=cash, positions=positions, off_positions=off_positions)
+from account_config import (Position, OffPosition, PortfolioConfig, load_config,
+                            read_json as _read_json, is_reference, data_path, nonnegative)
 
 
 def _parse_weekday_token(value: Any) -> Optional[int]:
@@ -216,101 +142,14 @@ def _is_off_auto_add_skipped(item: Dict[str, Any], trade_date: str) -> bool:
     return False
 
 
-def apply_off_auto_adds(
-    cfg_path: Path,
-    off_quotes: Dict[str, Dict[str, Any]],
-    trade_date: str,
-) -> Tuple[List[str], List[str], Optional[str]]:
+def apply_off_auto_adds(cfg_path, off_quotes, trade_date):
+    """Compatibility API: quotes cannot confirm a trade; only create pending plans."""
+    from transaction_ledger import prepare_plans
     try:
-        raw = _read_json(cfg_path)
-    except Exception as e:
-        return [], [], f"读取配置失败：{e}"
-
-    items = raw.get("off_positions")
-    if not isinstance(items, list) or not items:
-        return [], [], None
-
-    try:
-        td = date.fromisoformat(str(trade_date))
-    except Exception:
-        return [], [], f"trade_date 非法：{trade_date}"
-
-    changed = False
-    done_msgs: List[str] = []
-    warn_msgs: List[str] = []
-    now_ts = datetime.now().astimezone().isoformat(timespec="seconds")
-
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        code = str(item.get("code") or "").strip()
-        if not (len(code) == 6 and code.isdigit()):
-            continue
-
-        symbol = f"OF{code}"
-        last_done = str(item.get("_last_auto_add_trade_date") or "").strip()
-        if last_done == trade_date:
-            continue
-        if _is_off_auto_add_skipped(item, trade_date):
-            continue
-
-        add_amount, reasons, warns = _calc_off_auto_add_amount(item, td)
-        for w in warns:
-            warn_msgs.append(f"{symbol} {w}")
-        if add_amount <= 0:
-            continue
-
-        q = off_quotes.get(symbol) or {}
-        price = _to_float(q.get("price"))
-        if price is None or price <= 0:
-            price = _to_float(q.get("preclose"))
-        if price is None or price <= 0:
-            warn_msgs.append(f"{symbol} 自动加仓跳过：无法获取价格")
-            continue
-
-        old_shares = _to_float(item.get("shares")) or 0.0
-        old_cost = _to_float(item.get("cost"))
-
-        add_shares = add_amount / price
-        new_shares = old_shares + add_shares
-        if new_shares <= 0:
-            continue
-
-        new_cost = old_cost
-        if old_cost is not None and old_shares > 0:
-            new_cost = (old_cost * old_shares + add_amount) / new_shares
-        elif old_cost is None and old_shares <= 0:
-            new_cost = price
-        elif old_cost is not None and old_shares <= 0:
-            new_cost = add_amount / new_shares
-
-        item["shares"] = round(new_shares, 4)
-        if new_cost is not None:
-            item["cost"] = round(float(new_cost), 4)
-        item["_last_auto_add_trade_date"] = trade_date
-        item["_last_auto_add_amount"] = round(add_amount, 2)
-        item["_last_auto_add_price"] = round(float(price), 4)
-        item["_last_auto_add_ts"] = now_ts
-
-        changed = True
-        reason_text = "+".join(reasons) if reasons else "auto_add"
-        done_msgs.append(
-            f"{symbol} {reason_text} 金额={add_amount:.2f} 价格={price:.4f} "
-            f"份额={old_shares:.4f}->{new_shares:.4f}"
-        )
-
-    if not changed:
-        return [], warn_msgs, None
-
-    try:
-        record_store.backup_file(cfg_path, "before_auto_add")
-        record_store.atomic_write(
-            cfg_path, (json.dumps(raw, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        )
-    except Exception as e:
-        return [], warn_msgs, f"写回配置失败：{e}"
-
-    return done_msgs, warn_msgs, None
+        plans = prepare_plans(Path(cfg_path), trade_date, apply=True)
+        return [f"{p['symbol']} 待确认金额={p['amount']}" for p in plans], ['已生成计划；请按真实成交确认份额，账户持仓未改变'], None
+    except (ValueError, OSError) as exc:
+        return [], [], str(exc)
 
 
 def _eastmoney_secid(position: Position) -> str:
@@ -326,7 +165,7 @@ def fetch_quotes_eastmoney(positions: Iterable[Position]) -> Dict[str, Dict[str,
         "fltt": 2,
         "invt": 2,
         "secids": secids,
-        "fields": "f12,f13,f14,f2,f3,f4,f5,f6,f15,f16,f17,f18",
+        "fields": "f12,f13,f14,f2,f3,f4,f5,f6,f15,f16,f17,f18,f124",
         "ut": "bd1d9ddb04089700cf9c27f6f7426281",
     }
     headers = {"User-Agent": "Mozilla/5.0"}
@@ -344,6 +183,8 @@ def fetch_quotes_eastmoney(positions: Iterable[Position]) -> Dict[str, Dict[str,
             symbol = f"{exchange}{code}"
             out[symbol] = {
                 "provider": "eastmoney",
+                "quote_time": _source_timestamp(item.get('f124')),
+                "received_at": _now_cn().isoformat(timespec='seconds'),
                 "exchange": exchange,
                 "code": code,
                 "name": name,
@@ -362,54 +203,39 @@ def fetch_quotes_eastmoney(positions: Iterable[Position]) -> Dict[str, Dict[str,
     return out
 
 
+def _source_timestamp(value):
+    try:
+        return datetime.fromtimestamp(float(value), tz=ZoneInfo('Asia/Shanghai')).isoformat(timespec='seconds')
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
 def fetch_quotes_tencent(positions: Iterable[Position]) -> Dict[str, Dict[str, Any]]:
-    # 腾讯简版接口：qt.gtimg.cn
-    # 返回示例（字段可能变化）：v_s_sz159338="51~中证A500ETF~159338~1.226~0.001~0.08~12345~67890~...";
-    symbols = []
-    for p in positions:
-        prefix = "sh" if p.exchange.upper() == "SH" else "sz"
-        symbols.append(f"s_{prefix}{p.code}")
-
-    url = "https://qt.gtimg.cn/q=" + ",".join(symbols)
-    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"}
-    r = requests.get(url, headers=headers, timeout=10)
-    r.raise_for_status()
-
-    out: Dict[str, Dict[str, Any]] = {}
-    for line in r.text.splitlines():
-        line = line.strip()
-        if not line.startswith("v_s_") or "=" not in line:
+    symbols = [p.symbol.lower() for p in positions]
+    if not symbols:
+        return {}
+    response = requests.get('https://qt.gtimg.cn/q=' + ','.join(symbols),
+                            headers={'User-Agent': 'Mozilla/5.0', 'Referer': 'https://gu.qq.com/'}, timeout=10)
+    response.raise_for_status()
+    out = {}
+    for key, raw in re.findall(r'v_((?:sh|sz)\d{6})="([^"]*)"', response.text):
+        parts = raw.split('~')
+        if len(parts) < 38:
             continue
-        left, right = line.split("=", 1)
-        key = left.strip()
-        raw = right.strip().strip(";").strip('"')
-        parts = raw.split("~")
-        if len(parts) < 6:
-            continue
-
-        # key: v_s_sh588200 or v_s_sz159338
-        key2 = key.replace("v_s_", "")
-        exchange = "SH" if key2.startswith("sh") else "SZ"
-        code = key2[2:]
-
-        name = parts[1] if len(parts) > 1 else None
-        price = _to_float(parts[3] if len(parts) > 3 else None)
-        change = _to_float(parts[4] if len(parts) > 4 else None)
-        pct = _to_float(parts[5] if len(parts) > 5 else None)
-        volume = _to_float(parts[6] if len(parts) > 6 else None)
-        amount = _to_float(parts[7] if len(parts) > 7 else None)
-
-        symbol = f"{exchange}{code}"
-        out[symbol] = {
-            "provider": "tencent",
-            "exchange": exchange,
-            "code": code,
-            "name": name,
-            "price": price,
-            "pct": pct,
-            "change": change,
-            "volume": volume,
-            "amount": amount,
+        stamp = None
+        try:
+            stamp = datetime.strptime(parts[30], '%Y%m%d%H%M%S').replace(tzinfo=ZoneInfo('Asia/Shanghai')).isoformat()
+        except ValueError:
+            pass
+        out[key.upper()] = {
+            'provider': 'tencent', 'exchange': key[:2].upper(), 'code': key[2:],
+            'name': parts[1], 'price': _to_float(parts[3]), 'preclose': _to_float(parts[4]),
+            'open': _to_float(parts[5]), 'volume': _to_float(parts[6]),
+            'bid': _to_float(parts[9]), 'ask': _to_float(parts[19]),
+            'change': _to_float(parts[31]), 'pct': _to_float(parts[32]),
+            'high': _to_float(parts[33]), 'low': _to_float(parts[34]),
+            'amount': None if _to_float(parts[37]) is None else float(parts[37]) * 10000,
+            'quote_time': stamp, 'received_at': _now_cn().isoformat(timespec='seconds'),
         }
     return out
 
@@ -423,23 +249,29 @@ def fetch_quotes(
         missing: List[str] = []
         for p in positions_list:
             q = quotes.get(p.symbol) or {}
-            if _to_float(q.get("price")) is None:
+            if _to_float(q.get("price")) is None or float(q["price"]) <= 0:
                 missing.append(p.symbol)
         return missing
 
+    def checked(quotes):
+        missing = _missing_symbols(quotes)
+        return quotes, ('行情缺失：' + ', '.join(missing)) if missing else None
+
+    if not positions_list:
+        return {}, None
     provider = provider.lower().strip()
     if provider not in {"auto", "eastmoney", "tencent"}:
         raise ValueError("provider 只能是 auto/eastmoney/tencent")
 
     if provider == "eastmoney":
         try:
-            return fetch_quotes_eastmoney(positions_list), None
+            return checked(fetch_quotes_eastmoney(positions_list))
         except Exception as e:
             return {}, f"Eastmoney 拉取失败：{e}"
 
     if provider == "tencent":
         try:
-            return fetch_quotes_tencent(positions_list), None
+            return checked(fetch_quotes_tencent(positions_list))
         except Exception as e:
             return {}, f"腾讯拉取失败：{e}"
 
@@ -464,10 +296,10 @@ def fetch_quotes(
                 q = tencent_fill.get(sym)
                 if q and _to_float(q.get("price")) is not None:
                     eastmoney_quotes[sym] = q
-        return eastmoney_quotes, None
+        return checked(eastmoney_quotes)
 
     try:
-        return fetch_quotes_tencent(positions_list), None
+        return checked(fetch_quotes_tencent(positions_list))
     except Exception as e:
         errs = []
         if eastmoney_error is not None:
@@ -759,120 +591,17 @@ def fetch_off_quotes(
     return out, None
 
 
-def attach_off_snapshot(
-    snapshot: Dict[str, Any],
-    cfg: PortfolioConfig,
-    off_quotes: Dict[str, Dict[str, Any]],
-    off_ma_by_symbol: Optional[Dict[str, Dict[str, Optional[float]]]] = None,
-) -> Dict[str, Any]:
-    off_rows: List[Dict[str, Any]] = []
-    off_total_value = 0.0
-    off_known_cost_basis = 0.0
-    off_known_value_for_cost = 0.0
-    off_known_prev_value = 0.0
-    off_known_today_value_for_prev = 0.0
-    off_upnl_count = 0
-    off_dpnl_count = 0
-
-    for p in cfg.off_positions:
-        q = off_quotes.get(p.symbol, {})
-        ma = (off_ma_by_symbol or {}).get(p.symbol) or {}
-        price = _to_float(q.get("price"))
-        preclose = _to_float(q.get("preclose"))
-        config_name = (p.name or "").strip()
-        name = config_name if config_name else (q.get("name") or "")
-        pos_value = (p.shares * price) if (price is not None) else 0.0
-        off_total_value += pos_value
-
-        unreal_pnl = None
-        unreal_pnl_pct = None
-        if p.cost is not None and price is not None and p.shares:
-            off_upnl_count += 1
-            off_known_cost_basis += p.cost * p.shares
-            off_known_value_for_cost += price * p.shares
-            unreal_pnl = (price - p.cost) * p.shares
-            try:
-                unreal_pnl_pct = (price / p.cost - 1) * 100
-            except ZeroDivisionError:
-                unreal_pnl_pct = None
-
-        day_pnl = None
-        day_pnl_pct = None
-        if preclose is not None and price is not None and p.shares:
-            off_dpnl_count += 1
-            off_known_prev_value += preclose * p.shares
-            off_known_today_value_for_prev += price * p.shares
-            day_pnl = (price - preclose) * p.shares
-            try:
-                day_pnl_pct = (price / preclose - 1) * 100
-            except ZeroDivisionError:
-                day_pnl_pct = None
-
-        off_rows.append(
-            {
-                "symbol": p.symbol,
-                "exchange": "OF",
-                "code": p.code,
-                "name": name,
-                "shares": p.shares,
-                "cost": p.cost,
-                "price": price,
-                "open": None,
-                "high": None,
-                "low": None,
-                "pct": _to_float(q.get("pct")),
-                "change": _to_float(q.get("change")),
-                "preclose": preclose,
-                "volume": None,
-                "amount": None,
-                "position_value": pos_value,
-                "unreal_pnl": unreal_pnl,
-                "unreal_pnl_pct": unreal_pnl_pct,
-                "day_pnl": day_pnl,
-                "day_pnl_pct": day_pnl_pct,
-                "ma5": _to_float(ma.get("ma5")),
-                "ma10": _to_float(ma.get("ma10")),
-                "ma30": _to_float(ma.get("ma30")),
-                "weight": None,
-                "is_off": True,
-                "price_source": q.get("price_source"),
-                "nav_date": q.get("jzrq"),
-            }
-        )
-
-    off_total_pnl = None
-    off_total_pnl_pct = None
-    if off_known_cost_basis > 0:
-        off_total_pnl = off_known_value_for_cost - off_known_cost_basis
-        off_total_pnl_pct = off_total_pnl / off_known_cost_basis * 100
-
-    off_day_pnl = None
-    off_day_pnl_pct = None
-    if off_known_prev_value > 0:
-        off_day_pnl = off_known_today_value_for_prev - off_known_prev_value
-        off_day_pnl_pct = off_day_pnl / off_known_prev_value * 100
-
-    snapshot["off_rows"] = off_rows
-    snapshot["off_total_value"] = off_total_value
-    snapshot["off_total_pnl"] = off_total_pnl
-    snapshot["off_total_pnl_pct"] = off_total_pnl_pct
-    snapshot["off_day_pnl"] = off_day_pnl
-    snapshot["off_day_pnl_pct"] = off_day_pnl_pct
-    snapshot["off_upnl_count"] = off_upnl_count
-    snapshot["off_dpnl_count"] = off_dpnl_count
-    return snapshot
-
-
 def _to_float(x: Any) -> Optional[float]:
     if x is None:
         return None
     if isinstance(x, (int, float)):
-        return float(x)
+        return float(x) if math.isfinite(float(x)) else None
     s = str(x).strip()
     if not s or s in {"-", "None", "null"}:
         return None
     try:
-        return float(s)
+        value = float(s)
+        return value if math.isfinite(value) else None
     except ValueError:
         return None
 
@@ -1766,136 +1495,6 @@ def _turnover_from_record(record: Optional[Dict[str, Any]]) -> Dict[str, Optiona
     return {"volume_total": vol, "amount_total": amt}
 
 
-def compute_snapshot(
-    cfg: PortfolioConfig, quotes: Dict[str, Dict[str, Any]]
-) -> Dict[str, Any]:
-    rows = []
-    total_value = cfg.cash
-
-    active_count = 0
-    upnl_count = 0
-    dpnl_count = 0
-
-    known_cost_basis = 0.0
-    known_value_for_cost = 0.0
-
-    known_prev_value = cfg.cash
-    known_today_value_for_prev = cfg.cash
-
-    rt_volume_total = 0.0
-    rt_amount_total = 0.0
-    rt_volume_count = 0
-    rt_amount_count = 0
-
-    for p in cfg.positions:
-        q = quotes.get(p.symbol, {})
-        price = q.get("price")
-        preclose = q.get("preclose")
-        volume = _to_float(q.get("volume"))
-        amount = _to_float(q.get("amount"))
-        config_name = (p.name or "").strip()
-        name = config_name if config_name else (q.get("name") or "")
-        pos_value = (p.shares * price) if (price is not None) else 0.0
-        total_value += pos_value
-
-        if volume is not None:
-            rt_volume_total += float(volume)
-            rt_volume_count += 1
-        if amount is not None:
-            rt_amount_total += float(amount)
-            rt_amount_count += 1
-
-        if p.shares:
-            active_count += 1
-
-        unreal_pnl = None
-        unreal_pnl_pct = None
-        if p.cost is not None and price is not None and p.shares:
-            upnl_count += 1
-            known_cost_basis += p.cost * p.shares
-            known_value_for_cost += price * p.shares
-            unreal_pnl = (price - p.cost) * p.shares
-            try:
-                unreal_pnl_pct = (price / p.cost - 1) * 100
-            except ZeroDivisionError:
-                unreal_pnl_pct = None
-
-        day_pnl = None
-        day_pnl_pct = None
-        if preclose is not None and price is not None and p.shares:
-            dpnl_count += 1
-            known_prev_value += preclose * p.shares
-            known_today_value_for_prev += price * p.shares
-            day_pnl = (price - preclose) * p.shares
-            try:
-                day_pnl_pct = (price / preclose - 1) * 100
-            except ZeroDivisionError:
-                day_pnl_pct = None
-
-        rows.append(
-            {
-                "symbol": p.symbol,
-                "exchange": p.exchange,
-                "code": p.code,
-                "name": name,
-                "shares": p.shares,
-                "cost": p.cost,
-                "price": price,
-                "open": q.get("open"),
-                "high": q.get("high"),
-                "low": q.get("low"),
-                "pct": q.get("pct"),
-                "change": q.get("change"),
-                "preclose": preclose,
-                "volume": volume,
-                "amount": amount,
-                "position_value": pos_value,
-                "unreal_pnl": unreal_pnl,
-                "unreal_pnl_pct": unreal_pnl_pct,
-                "day_pnl": day_pnl,
-                "day_pnl_pct": day_pnl_pct,
-            }
-        )
-
-    for r in rows:
-        r["weight"] = (r["position_value"] / total_value * 100) if total_value else 0.0
-
-    upnl_total = None
-    upnl_total_pct = None
-    if known_cost_basis > 0:
-        upnl_total = known_value_for_cost - known_cost_basis
-        upnl_total_pct = upnl_total / known_cost_basis * 100
-
-    dpnl_total = None
-    dpnl_total_pct = None
-    if known_prev_value > 0 and dpnl_count > 0:
-        dpnl_total = known_today_value_for_prev - known_prev_value
-        dpnl_total_pct = dpnl_total / known_prev_value * 100
-
-    return {
-        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "cash": cfg.cash,
-        "total_value": total_value,
-        "active_count": active_count,
-        "day_pnl": dpnl_total,
-        "day_pnl_pct": dpnl_total_pct,
-        "day_pnl_count": dpnl_count,
-        "total_pnl": upnl_total,
-        "total_pnl_pct": upnl_total_pct,
-        "upnl_total": upnl_total,
-        "upnl_total_pct": upnl_total_pct,
-        "upnl_count": upnl_count,
-        "dpnl_total": dpnl_total,
-        "dpnl_total_pct": dpnl_total_pct,
-        "dpnl_count": dpnl_count,
-        "rt_volume_total": (rt_volume_total if rt_volume_count > 0 else None),
-        "rt_amount_total": (rt_amount_total if rt_amount_count > 0 else None),
-        "rt_volume_count": rt_volume_count,
-        "rt_amount_count": rt_amount_count,
-        "rows": rows,
-    }
-
-
 _PTD_MAGIC = "PTD1"
 
 
@@ -2146,7 +1745,7 @@ def attach_ma60_references(
     provider = provider.lower().strip()
     row_symbols = {r.get("symbol") for r in snapshot.get("rows") or []}
     selected = {p.symbol: p for p in positions
-                if p.symbol in MA60_REFERENCE_SYMBOLS and p.symbol in row_symbols}
+                if is_reference(p) and p.symbol in row_symbols}
     if not selected:
         return
 
@@ -2386,8 +1985,8 @@ def render_table(
     )
 
     t = _new_table(f"Portfolio @ {snapshot['ts']}")
-    reference_rows = [r for r in main_rows if r.get("symbol") in MA60_REFERENCE_SYMBOLS]
-    _add_rows(t, [r for r in main_rows if r.get("symbol") not in MA60_REFERENCE_SYMBOLS])
+    reference_rows = [r for r in main_rows if r.get("reference_group", r.get("symbol") in MA60_REFERENCE_SYMBOLS)]
+    _add_rows(t, [r for r in main_rows if not r.get("reference_group", r.get("symbol") in MA60_REFERENCE_SYMBOLS)])
 
     total_pnl = snapshot.get("total_pnl")
     total_pnl_pct = snapshot.get("total_pnl_pct")
@@ -2417,10 +2016,14 @@ def render_table(
 
     t.caption = (
         f"Cash: {snapshot['cash']:.2f}   "
-        f"Total: {snapshot['total_value']:.2f}   "
+        f"Total: {_fmt_num(snapshot.get('total_value'), 2)}   "
         f"{total_pnl_label}: {_fmt_signed(total_pnl, 2)} ({_fmt_pct(total_pnl_pct)})   "
         f"{day_pnl_label}: {_fmt_signed(day_pnl, 2)} ({_fmt_pct(day_pnl_pct)})"
     )
+    if snapshot.get('missing_price_symbols'):
+        t.caption += '   行情缺失：' + ','.join(snapshot['missing_price_symbols']) + f"；已知资产部分={snapshot.get('known_total_value', 0):.2f}"
+    if snapshot.get("quote_error"):
+        t.caption += "   行情提示：" + snapshot["quote_error"]
     tier_588710 = _tier_text_588710(main_rows, daily_records)
     if tier_588710:
         t.caption += f"   {tier_588710}"
@@ -2563,35 +2166,66 @@ def append_snapshot_csv(log_path: Path, snapshot: Dict[str, Any]) -> None:
         )
 
 
+def close_quote_issues(snapshot, trade_date):
+    issues = []
+    for row in snapshot['rows']:
+        shares = _to_float(row.get('shares'))
+        if shares == 0:
+            continue
+        if shares is None:
+            issues.append(row['symbol'] + '份额缺失')
+        price = _to_float(row.get('price'))
+        if price is None or price <= 0:
+            issues.append(row['symbol'] + '价格缺失')
+        try:
+            stamp = datetime.fromisoformat(row.get('quote_time') or '')
+            if stamp.tzinfo is None:
+                raise ValueError('missing timezone')
+            if stamp.astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat() != trade_date or stamp.astimezone(ZoneInfo('Asia/Shanghai')).time() < dt_time(15, 0):
+                raise ValueError('wrong day')
+        except (ValueError, TypeError):
+            issues.append(row['symbol'] + '行情日期未确认或非当日')
+    return issues
+
+
 def cmd_close(args: argparse.Namespace) -> int:
     cfg_path = Path(args.config)
-    cfg = load_config(cfg_path)
+    cfg_bytes = cfg_path.read_bytes()
+    from account_config import validate_config
+    cfg = validate_config(json.loads(cfg_bytes))
     cash_override = getattr(args, "cash", None)
     if cash_override is not None:
         try:
-            cfg = PortfolioConfig(
-                cash=float(cash_override),
-                positions=cfg.positions,
-                off_positions=cfg.off_positions,
-            )
-        except Exception:
-            console.print(f"[yellow]cash 参数解析失败，已忽略：{cash_override}[/yellow]")
+            cfg = replace(cfg, cash=nonnegative(cash_override, 'cash'))
+        except ValueError as exc:
+            console.print(f'[red]{exc}[/red]')
+            return 2
 
     ts_cn = _now_cn()
     if _cn_market_open_window(ts_cn) and not bool(getattr(args, "allow_open", False)):
         if not args.quiet:
             console.print(
                 f"[yellow]当前为交易时段（{ts_cn.strftime('%Y-%m-%d %H:%M %Z')}），"
-                f"未写入 close 日快照。若确实要写入请加 --allow-open。[/yellow]"
+                f"未写入 close 日快照；请在 15:05 后确认当日收盘行情再运行。[/yellow]"
             )
         return 0
 
+    try:
+        trade_date = market_calendar.latest_completed_day(ts_cn, args.provider)
+    except ValueError as exc:
+        console.print(f'[red]{exc}；未写入收盘记录[/red]')
+        return 2
+    if trade_date != ts_cn.date().isoformat() or ts_cn.time() < _CN_MARKET_CLOSE_READY:
+        if not args.quiet:
+            console.print(f'[yellow]今天没有已确认完成的交易日，未写入；最近完成日期={trade_date}。跨日请使用历史补录。[/yellow]')
+        return 0
     quotes, err = fetch_quotes(cfg.positions, provider=args.provider)
-    if err:
-        console.print(f"[red]{err}[/red]")
+    snapshot = compute_snapshot(cfg, quotes)
+    problems = close_quote_issues(snapshot, trade_date)
+    if problems:
+        console.print('[red]收盘行情不完整：' + '；'.join(problems) + '；未写入[/red]')
         return 2
 
-    snapshot = compute_snapshot(cfg, quotes)
     off_quotes: Dict[str, Dict[str, Any]] = {}
     off_err: Optional[str] = None
     if cfg.off_positions:
@@ -2610,13 +2244,14 @@ def cmd_close(args: argparse.Namespace) -> int:
         if provider_used:
             break
 
-    out_path = Path(args.out)
-    trade_date = _effective_trade_date_for_close(ts_cn)
+    out_path = data_path(args.out, cfg.account_id, config_path=cfg_path)
 
     try:
         existing_records = load_daily_records(out_path) if out_path.exists() else []
-    except Exception:
-        existing_records = []
+        record_store.require_account(existing_records, cfg.account_id)
+    except (ValueError, OSError) as exc:
+        console.print(f'[red]收盘日志检查失败：{exc}[/red]')
+        return 2
     existing_by_date: Dict[str, Dict[str, Any]] = {}
     for r in existing_records:
         td = str(r.get("trade_date") or "").strip()
@@ -2647,7 +2282,7 @@ def cmd_close(args: argparse.Namespace) -> int:
             if not isinstance(r, dict):
                 continue
             symbol = str(r.get("symbol") or "").strip()
-            if symbol in MA60_REFERENCE_SYMBOLS:
+            if r.get("reference_group", symbol in MA60_REFERENCE_SYMBOLS):
                 continue
             price = _to_float(r.get("price"))
             if not symbol or price is None:
@@ -2759,6 +2394,9 @@ def cmd_close(args: argparse.Namespace) -> int:
         "provider_requested": str(args.provider),
         "provider_used": provider_used,
         "config_digest": _config_digest(cfg_path),
+        "account_id": cfg.account_id,
+        "valuation_complete": snapshot.get("valuation_complete"),
+        "missing_nav_symbols": [r["symbol"] for r in snapshot.get("off_rows", []) if r.get("shares") and (r.get("nav_date") != trade_date or not str(r.get("price_source", "")).startswith("nav"))],
         "cash": snapshot.get("cash"),
         "total_value": snapshot.get("total_value"),
         "day_pnl": snapshot.get("day_pnl"),
@@ -2785,19 +2423,13 @@ def cmd_close(args: argparse.Namespace) -> int:
     }
 
     try:
-        written = append_daily_log(out_path, record, force=bool(args.force) or should_update)
+        with record_store.record_lock(cfg_path):
+            if cfg_path.read_bytes() != cfg_bytes:
+                raise ValueError('账户在获取行情期间发生变化，请重新运行收盘')
+            written = append_daily_log(out_path, record, force=bool(args.force) or should_update)
     except Exception as e:
         console.print(f"[red]写入失败：{e}[/red]")
         return 2
-
-    auto_add_msgs: List[str] = []
-    auto_add_warns: List[str] = []
-    if cfg.off_positions and not bool(getattr(args, "no_apply_off_add", False)):
-        done, warns, auto_err = apply_off_auto_adds(cfg_path, off_quotes, trade_date)
-        auto_add_msgs = done
-        auto_add_warns = warns
-        if auto_err:
-            auto_add_warns.append(auto_err)
 
     if not written:
         if not args.quiet:
@@ -2805,10 +2437,6 @@ def cmd_close(args: argparse.Namespace) -> int:
                 f"[yellow]当天记录已存在（trade_date={record['trade_date']}），已跳过。"
                 f"如需追加修订版本请加 --force。[/yellow]"
             )
-            for msg in auto_add_msgs:
-                console.print(f"[green]自动定投[/green] {msg}")
-            if auto_add_warns:
-                console.print(f"[yellow]自动定投提示[/yellow] {'; '.join(auto_add_warns)}")
             if kline_errors:
                 msg = "; ".join(f"{k}: {v}" for k, v in list(kline_errors.items())[:3])
                 console.print(f"[yellow]MA 回填失败（部分）：{msg}[/yellow]")
@@ -2856,11 +2484,6 @@ def cmd_close(args: argparse.Namespace) -> int:
                 f"OffPnL={_fs(off_total_pnl)} ({_fp(off_total_pnl_pct)})[/dim]"
             )
 
-        for msg in auto_add_msgs:
-            console.print(f"[green]自动定投[/green] {msg}")
-        if auto_add_warns:
-            console.print(f"[yellow]自动定投提示[/yellow] {'; '.join(auto_add_warns)}")
-
         if kline_errors:
             msg = "; ".join(f"{k}: {v}" for k, v in list(kline_errors.items())[:3])
             console.print(f"[yellow]MA 回填失败（部分）：{msg}[/yellow]")
@@ -2869,13 +2492,16 @@ def cmd_close(args: argparse.Namespace) -> int:
 
 
 def cmd_daily(args: argparse.Namespace) -> int:
-    in_path = Path(args.file)
+    cfg = load_config(Path(args.config)) if getattr(args, 'config', None) else None
+    in_path = data_path(args.file, cfg.account_id, config_path=args.config) if cfg else Path(args.file)
     if not in_path.exists():
         console.print(f"[red]找不到文件：{in_path}[/red]")
         return 2
 
     try:
         records = load_daily_records(in_path)
+        if cfg:
+            record_store.require_account(records, cfg.account_id)
     except Exception as e:
         console.print(f"[red]读取失败：{e}[/red]")
         return 2
@@ -2976,9 +2602,10 @@ def cmd_low(args: argparse.Namespace) -> int:
             console.print("[red]请指定 --code/--symbol，或使用 --all[/red]")
             return 2
 
-    in_path = Path(args.file)
+    in_path = data_path(args.file, cfg.account_id, config_path=args.config)
     try:
         records = load_daily_records(in_path)
+        record_store.require_account(records, cfg.account_id)
     except Exception as e:
         console.print(f"[red]读取失败：{e}[/red]")
         return 2
@@ -3292,15 +2919,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
     cash_override = getattr(args, "cash", None)
     if cash_override is not None:
         try:
-            cfg = PortfolioConfig(
-                cash=float(cash_override),
-                positions=cfg.positions,
-                off_positions=cfg.off_positions,
-            )
-        except Exception:
-            console.print(f"[yellow]cash 参数解析失败，已忽略：{cash_override}[/yellow]")
-    log_path = Path(args.log) if args.log else None
-    daily_path = Path(args.daily) if str(getattr(args, "daily", "")).strip() else None
+            cfg = replace(cfg, cash=nonnegative(cash_override, 'cash'))
+        except ValueError as exc:
+            console.print(f'[red]{exc}[/red]')
+            return 2
+    log_path = data_path(args.log, cfg.account_id, default="data/snapshots.csv", config_path=args.config) if args.log else None
+    daily_path = data_path(args.daily, cfg.account_id, config_path=args.config) if str(getattr(args, "daily", "")).strip() else None
 
     benchmark_arg = str(getattr(args, "benchmark", "") or "").strip()
     benchmark_pos: Optional[Position] = None
@@ -3345,6 +2969,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             mtime = float(daily_path.stat().st_mtime)
             if daily_mtime is None or mtime != daily_mtime:
                 records = load_daily_records(daily_path)
+                record_store.require_account(records, cfg.account_id)
                 records = [
                     r
                     for r in records
@@ -3405,9 +3030,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
             fetch_positions.append(benchmark_pos)
 
         quotes, err = fetch_quotes(fetch_positions, provider=args.provider)
-        if err:
-            return None, err
         snapshot = compute_snapshot(cfg, quotes)
+        if err:
+            snapshot["quote_error"] = err
         if cfg.off_positions:
             off_quotes, off_err = fetch_off_quotes(cfg.off_positions, provider=args.provider)
             off_ma_by_symbol, off_ma_errors = _compute_off_mas(
@@ -3441,7 +3066,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             if not isinstance(r, dict):
                 continue
             sym = str(r.get("symbol") or "").strip()
-            if sym in MA60_REFERENCE_SYMBOLS:
+            if r.get("reference_group", sym in MA60_REFERENCE_SYMBOLS):
                 continue
             closes = close_series_by_symbol.get(sym, [])
             fallback = last_ma_by_symbol.get(sym, {})
@@ -3588,7 +3213,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument(
         "--allow-open",
         action="store_true",
-        help="允许在交易时段写入 close 日快照（默认会跳过，避免把盘中数据当成收盘）",
+        help="兼容旧参数；正式收盘仍须完成交易日和当日有效行情",
     )
     c.add_argument("--ma-provider", default="auto", help="MA 历史数据源：auto/eastmoney/tencent")
     c.add_argument("--ma-days", type=int, default=60, help="MA 回填历史天数（至少 30）")
@@ -3597,11 +3222,12 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument(
         "--no-apply-off-add",
         action="store_true",
-        help="close 后不把 off_positions 的 daily_add/weekly_add 自动落到 shares/cost",
+        help="兼容旧参数；收盘现已始终禁止估值自动入账",
     )
     c.set_defaults(func=cmd_close)
 
     d = sub.add_parser("daily", help="解码并查看 close 日志（可选）")
+    d.add_argument('--config', default=None, help='按账户选择默认日志路径并核对身份')
     d.add_argument("--file", default=record_store.DEFAULT_DAILY, help="close 输出文件")
     d.add_argument("--tail", type=int, default=10, help="展示最近 N 条（0=全部）")
     d.add_argument("--json", action="store_true", help="输出可读 JSON")
@@ -3634,10 +3260,19 @@ def build_parser() -> argparse.ArgumentParser:
     br.add_argument("--offline", action="store_true", help="只用缓存，不联网（需缓存命中）")
     br.set_defaults(func=cmd_brief)
 
+    for name, label in (('ledger', '真实交易、分红、对账与收益统计'), ('valuation', '指数估值与 ETF 成分重合参考')):
+        sub.add_parser(name, help=label)
     return p
 
 
 def main() -> int:
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] in ('ledger', 'valuation'):
+        if sys.argv[1] == 'ledger':
+            from transaction_ledger import main as entry
+        else:
+            from valuation import main as entry
+        return entry(sys.argv[2:])
     parser = build_parser()
     args = parser.parse_args()
     return int(args.func(args))

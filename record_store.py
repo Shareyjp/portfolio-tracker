@@ -79,6 +79,9 @@ def _revision_key(entry):
 
 
 def select_entries(entries):
+    identities = {r.get('account_id', 'default') for _, r in entries}
+    if len(identities) > 1:
+        raise ValueError('同一日志混有多个账户，请分离账户数据目录')
     selected = {}
     for entry in entries:
         day = entry[1]["trade_date"]
@@ -123,6 +126,8 @@ def append_record(path, record, *, force=False):
             entries, issues = read_entries(path)
             if issues:
                 raise ValueError("先修复损坏记录再追加：" + "; ".join(issues))
+            if any(r.get('account_id', 'default') != record.get('account_id', 'default') for _, r in entries):
+                raise ValueError('日志属于其他账户，拒绝混写')
             if not force and any(r["trade_date"] == day for _, r in entries):
                 return False
         with path.open("ab+") as handle:
@@ -172,7 +177,7 @@ def atomic_write(path, payload):
 
 def finite_number(value):
     try:
-        return value is not None and math.isfinite(float(value))
+        return value is not None and not isinstance(value, bool) and math.isfinite(float(value))
     except (ValueError, TypeError):
         return False
 
@@ -183,7 +188,7 @@ def account_issues(record):
     issues = []
     if not all(finite_number(record.get(k)) for k in ("cash", "total_value")):
         issues.append("现金或场内总资产缺失")
-    if not record.get("rows"):
+    if "rows" not in record:
         issues.append("场内明细缺失")
     for row in record.get("rows", []):
         if not finite_number(row.get("shares")):
@@ -193,3 +198,15 @@ def account_issues(record):
         ):
             issues.append(f"{row.get('symbol', '?')}持仓价格缺失")
     return issues
+
+
+def require_account(records, account_id):
+    if any(r.get('account_id', 'default') != account_id for r in records):
+        raise ValueError('记录账户与当前配置不一致，请使用独立数据目录')
+
+
+def write_derived(path, payload, *, sources=()):
+    path = Path(path).resolve()
+    if path in {Path(source).resolve() for source in sources}:
+        raise ValueError('导出路径与源文件相同，拒绝覆盖')
+    atomic_write(path, payload)

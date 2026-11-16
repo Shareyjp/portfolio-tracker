@@ -1,0 +1,7 @@
+id,date,kind,symbol,shares,price,amount,fee,funding,source,reason
+demo-deposit,2025-01-02,deposit,,,,200,0,account,fictional-demo,
+demo-buy,2025-01-03,buy,SH512890,100,2,200,1,account,fictional-demo,
+demo-dividend,2025-02-03,cash_dividend,SH512890,,,10,0,account,fictional-demo,
+demo-sell,2025-03-03,sell,SH512890,50,3,150,1,account,fictional-demo,
+demo-reinvest,2025-04-03,reinvest_dividend,OF002834,5,2,10,0,account,fictional-demo,
+demo-withdraw,2025-05-06,withdrawal,,,,100,0,account,fictional-demo,

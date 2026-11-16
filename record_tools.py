@@ -9,7 +9,9 @@ from datetime import date, datetime
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import shlex
 import uuid
 
 import record_store as store
@@ -102,8 +104,7 @@ def daily_summary(record, revision_count):
         day_pnl = record.get("dpnl_total")
     if kind == "account" and active and known < len(active):
         flags.append(f"当日盈亏行情不全({known}/{len(active)})")
-        if known == 0:
-            day_pnl = None
+        day_pnl = None
     missing = record.get("missing_nav_symbols") or []
     if missing:
         flags.append("缺确认净值:" + ",".join(missing))
@@ -138,26 +139,30 @@ def cell(value):
 
 def report(root, config_path=None):
     root = Path(root).resolve()
-    path = root / store.DEFAULT_DAILY
-    if not path.exists() and (root / "data/.pt_daily.dat").exists():
-        path = root / "data/.pt_daily.dat"
-    raw = path.read_bytes() if path.exists() else None
-    entries, issues = store.read_entries(path) if raw is not None else ([], [])
-    selected = store.select_entries(entries)
-    counts = Counter(r["trade_date"] for _, r in entries)
-    summaries = [daily_summary(r, counts[r["trade_date"]]) for _, r in selected]
-    config_path = Path(config_path) if config_path is not None else Path("portfolio.json")
+    from account_config import validate_config, data_path
+    config_path = Path(config_path) if config_path is not None else Path('portfolio.json')
     if not config_path.is_absolute():
         config_path = root / config_path
     config_bytes = config_path.read_bytes()
     config = json.loads(config_bytes)
-    out = root / "reports"
+    cfg = validate_config(config)
+    account_root = config_path.resolve().parent
+    path = data_path(store.DEFAULT_DAILY, cfg.account_id, config_path=config_path)
+    if cfg.account_id == 'default' and not path.exists() and (account_root / 'data/.pt_daily.dat').exists():
+        path = account_root / 'data/.pt_daily.dat'
+    raw = path.read_bytes() if path.exists() else None
+    entries, issues = store.read_entries(path) if raw is not None else ([], [])
+    store.require_account([r for _, r in entries], cfg.account_id)
+    selected = store.select_entries(entries)
+    counts = Counter(r['trade_date'] for _, r in entries)
+    summaries = [daily_summary(r, counts[r['trade_date']]) for _, r in selected]
+    out = account_root / "reports" if cfg.account_id == "default" else account_root / "reports" / cfg.account_id
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
     market = [r["trade_date"] for _, r in selected if r.get("market_data_only") is True]
     duplicate_dates = {day: count for day, count in counts.items() if count > 1}
     flagged = [r for r in summaries if r["issues"]]
     metadata = {
-        "generated_at": stamp, "source": str(path.relative_to(root)),
+        "generated_at": stamp, "source": os.path.relpath(path, account_root),
         "source_sha256": digest(raw) if raw is not None else None,
         "config_sha256": digest(config_bytes),
         "raw_records": len(entries), "trade_dates": len(selected),
@@ -175,13 +180,13 @@ def report(root, config_path=None):
     contents["daily.csv"] = "\ufeff" + stream.getvalue()
     latest = summaries[-1]["trade_date"] if summaries else "无"
     links = ["[日汇总 CSV](daily.csv)", "[检查明细](audit.json)",
-             "[文件说明](../docs/RECORDS.md)"]
+             f"[文件说明](<{os.path.relpath(root / 'docs/RECORDS.md', out)}>)"]
     for filename, label in (("TRADING_PLAN.md", "当前计划"), ("journal/README.md", "交易与讨论记录")):
-        if (root / filename).is_file():
-            links.insert(0, f"[{label}](../{filename})")
+        if (account_root / filename).is_file():
+            links.insert(0, f"[{label}](<{os.path.relpath(account_root / filename, out)}>)")
     lines = ["# 账户与记录总览", "", f"生成时间：{stamp}。最新已记录日期：{latest}。",
-             f"这是离线生成的视图；本次账户配置为 `{config_path.name}`，收盘原始记录以 `data/daily.jsonl` 为准。",
-             "运行 `.venv/bin/python record_tools.py report` 刷新；本页不是实时行情。", "",
+             f"这是离线生成的视图；账户为 `{cfg.account_id}`，配置为 `{config_path.name}`，原始记录以 `{os.path.relpath(path, account_root)}` 为准。",
+             f"运行 `.venv/bin/python record_tools.py report --config {shlex.quote(str(config_path))}` 刷新；本页不是实时行情。", "",
              " · ".join(links), "",
              "## 当前账本", "", f"场内账面现金：**{number(config.get('cash'))} 元**（待券商余额核对）。",
              "份额和成本来自当前配置；以下不使用历史价格估算当前市值。", "",
@@ -205,7 +210,7 @@ def report(root, config_path=None):
               f"- {len(market)} 个日期只有市场补录：{', '.join(market) or '无'}。",
               f"- 无法读取的行：{len(issues)}。有质量提示的日期：{len(flagged)}（包含净值发布延迟）。",
               "- 离线检查不推定节假日，也不能据此保证交易日没有缺漏。",
-              "- 交易流水尚不完整，无法从快照恢复完整现金流水、已实现收益或净入金调整后的收益率。", ""]
+              "- 收益统计请用 `pt.py ledger --config 配置路径 report`；仅凭快照不能恢复未记录的真实流水。", ""]
     if issues:
         lines += ["### 损坏记录", ""] + [f"- {cell(issue)}" for issue in issues] + [""]
     lines += ["## 最近十个记录日期", "",

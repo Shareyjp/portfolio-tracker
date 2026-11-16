@@ -13,7 +13,7 @@ BENCHMARK="${BENCHMARK:-SH000001}"
 DAILY="${DAILY:-data/daily.jsonl}"
 CASH="${CASH:-}"
 if [ "${CHECK_CLOSE:-1}" != "0" ]; then
-  python check_close_log.py --file "$DAILY" --benchmark "$BENCHMARK" --provider auto || true
+  python check_close_log.py --config "$CONFIG" --file "$DAILY" --benchmark "$BENCHMARK" --provider auto || true
 fi
 if [ -n "${CASH}" ]; then
   python pt.py watch --once --config "$CONFIG" --provider auto --benchmark "$BENCHMARK" --daily "$DAILY" --cash "$CASH" "$@"

@@ -1,0 +1,9 @@
+{
+  "account_id": "demo",
+  "cash": 1000,
+  "positions": [
+    {"exchange": "SH", "code": "512890", "name": "演示标的A（数据虚构）", "shares": 0, "cost": null, "reference": true, "index_id": "DEMO_INDEX_A"},
+    {"exchange": "SH", "code": "515180", "name": "演示标的B（数据虚构）", "shares": 0, "cost": null, "reference": true, "index_id": "DEMO_INDEX_B"}
+  ],
+  "off_positions": []
+}

@@ -151,8 +151,9 @@ class MA60ReferenceTests(unittest.TestCase):
                 "close", "--config", str(config), "--out", str(path),
                 "--quiet", "--no-apply-off-add"])
             with patch.object(pt, "_now_cn", return_value=self.now.replace(hour=16)), \
+                    patch.object(pt.market_calendar, "latest_completed_day", return_value="2026-11-12"), \
                     patch.object(pt, "fetch_quotes", return_value=({
-                        "SH515180": {"price": 2, "preclose": 2}}, None)), \
+                        "SH515180": {"price": 2, "preclose": 2, "quote_time": "2026-11-12T15:00:00+08:00"}}, None)), \
                     patch.object(pt, "fetch_kline", return_value=(closes_through("2026-11-12"), None)), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(pt.cmd_close(args), 0)
