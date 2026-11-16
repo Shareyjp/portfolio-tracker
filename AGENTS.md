@@ -5,5 +5,8 @@
 - Back up existing account/data files with `record_store.backup_file` before a migration or correction. Preserve every revision and use the existing file lock and atomic-write helpers.
 - A market backfill must not apply automatic investments or turn missing balances/prices into zero. Confirmed NAVs and intraday estimates need distinct labels and dates.
 - Public commits contain code, sample configuration, tests and general documentation. Keep actual accounts, research journals, reports, backups and credentials out of commits.
-- Review changes against a clean checkout. Do not run a real `close` command as a smoke test: it can book configured off-exchange contributions. Use temporary data or mocks.
+- Review changes against a clean checkout. Do not run a real `close` command as a smoke test: it writes private account snapshots. Use temporary data or mocks.
 - Keep the macOS `.command` launchers and Bash `.sh` launchers consistent. Existing working Python environments should be reused; broken ones should be backed up before replacement.
+- Confirmed ledger events and materialized balances must remain in one atomic account document. Quotes and pending investment plans must never create fills. Validate the entire batch before applying, deduplicate by source/id, and preserve reversals as events.
+- Use Chinese commit titles and numbered Chinese bodies explaining concrete behavior changes and validation results.
+- Keep direct dependency constraints and CI checks aligned when updating requirements.

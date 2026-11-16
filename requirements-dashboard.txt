@@ -1,4 +1,4 @@
 -r requirements.txt
-streamlit>=1.49.0
-streamlit-autorefresh>=1.0.1
+streamlit>=1.49.0,<2
+streamlit-autorefresh>=1.0.1,<2
 

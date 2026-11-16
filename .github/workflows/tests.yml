@@ -26,8 +26,11 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-          cache-dependency-path: 'requirements*.txt'
+          cache-dependency-path: |
+            requirements*.txt
+            constraints.txt
       - run: python -m pip install -r requirements-dashboard.txt
+      - run: python -m pip check
       - run: python -m unittest discover -s tests -v
       - name: Check Bash entry points
         run: for script in *.sh; do bash -n "$script"; done
