@@ -4,32 +4,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-CONFIG="${CONFIG:-portfolio.json}"
-if [[ ! -f "$CONFIG" ]]; then
-  CONFIG="portfolio.example.json"
-fi
-
-if [[ ! -f "$CONFIG" ]]; then
-  echo "[ERROR] 找不到配置文件：portfolio.json / portfolio.example.json"
-  exit 2
-fi
-
-if [[ ! -d ".venv" ]]; then
-  echo "[INFO] 未找到 .venv，正在创建虚拟环境..."
-  python3 -m venv .venv
-fi
-
-source ".venv/bin/activate"
-
-export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/cert.pem}"
-export REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-/etc/ssl/cert.pem}"
-
-python -c "import requests, rich" >/dev/null 2>&1 || {
-  echo "[INFO] 正在安装依赖..."
-  python -m pip install -r requirements.txt
-}
-
-echo "[INFO] 读取配置：$CONFIG"
+. ./launcher_common.sh
+select_project_config preview
+prepare_project_runtime
 
 echo ""
 echo "选择一个动作："
@@ -38,6 +15,7 @@ echo "  2) 实时看盘（watch）"
 echo "  3) 收盘写入 close 日快照（close）"
 echo "  4) 近 N 天简报（brief）"
 echo "  5) 从 snapshots.csv 画图（plot）"
+echo "  6) 刷新账户与记录总览（离线）"
 echo "  q) 退出"
 
 choice="${CHOICE:-}"
@@ -49,8 +27,11 @@ choice="${choice:-1}"
 case "$choice" in
   1)
     BENCHMARK="${BENCHMARK:-SH000001}"
-    DAILY="${DAILY:-data/.pt_daily.dat}"
+    DAILY="${DAILY:-data/daily.jsonl}"
     CASH="${CASH:-}"
+    if [[ "${CHECK_CLOSE:-1}" != "0" ]]; then
+      python check_close_log.py --file "$DAILY" --benchmark "$BENCHMARK" --provider auto || true
+    fi
     extra=()
     if [[ -n "${CASH}" ]]; then
       extra+=(--cash "$CASH")
@@ -61,8 +42,11 @@ case "$choice" in
     INTERVAL="${INTERVAL:-5}"
     PROVIDER="${PROVIDER:-auto}"
     BENCHMARK="${BENCHMARK:-SH000001}"
-    DAILY="${DAILY:-data/.pt_daily.dat}"
+    DAILY="${DAILY:-data/daily.jsonl}"
     CASH="${CASH:-}"
+    if [[ "${CHECK_CLOSE:-1}" != "0" ]]; then
+      python check_close_log.py --file "$DAILY" --benchmark "$BENCHMARK" --provider "$PROVIDER" || true
+    fi
     extra=()
     if [[ -n "${CASH}" ]]; then
       extra+=(--cash "$CASH")
@@ -70,6 +54,10 @@ case "$choice" in
     python pt.py watch --config "$CONFIG" --provider "$PROVIDER" --interval "$INTERVAL" --benchmark "$BENCHMARK" --daily "$DAILY" "${extra[@]}"
     ;;
   3)
+    if [[ "$CONFIG" = "portfolio.example.json" ]]; then
+      echo "[ERROR] 请先建立自己的 portfolio.json，再记录收盘。"
+      exit 2
+    fi
     PROVIDER="${PROVIDER:-auto}"
     python pt.py close --config "$CONFIG" --provider "$PROVIDER"
     ;;
@@ -88,6 +76,10 @@ case "$choice" in
     python pt.py plot --log "$LOG" --out "$OUT"
     echo "[INFO] 输出目录：$OUT"
     ;;
+  6)
+    python record_tools.py report --config "$CONFIG"
+    echo "[INFO] 总览：$SCRIPT_DIR/reports/overview.md"
+    ;;
   q|Q)
     exit 0
     ;;
@@ -96,4 +88,3 @@ case "$choice" in
     exit 2
     ;;
 esac
-

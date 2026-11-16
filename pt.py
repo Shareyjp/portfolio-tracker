@@ -1,21 +1,23 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import csv
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import time
-import zlib
 from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as dt_time, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlencode
+
+import record_store
 
 try:
     import requests
@@ -35,6 +37,10 @@ except ModuleNotFoundError as e:  # pragma: no cover
     ) from e
 
 console = Console()
+
+# Dividend/value reference group; other equities keep MA5/10/30.
+MA60_REFERENCE_SYMBOLS = frozenset({"SH512890", "SZ159263", "SH515180", "SH561580"})
+MA60_REFERENCE_FIELDS = ("ma60_lower", "ma60", "ma60_upper")
 
 try:
     from zoneinfo import ZoneInfo
@@ -297,9 +303,9 @@ def apply_off_auto_adds(
         return [], warn_msgs, None
 
     try:
-        cfg_path.write_text(
-            json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        record_store.backup_file(cfg_path, "before_auto_add")
+        record_store.atomic_write(
+            cfg_path, (json.dumps(raw, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         )
     except Exception as e:
         return [], warn_msgs, f"写回配置失败：{e}"
@@ -477,9 +483,7 @@ def fetch_off_quotes_sina(
     out: Dict[str, Dict[str, Any]] = {}
     errs: List[str] = []
     valid_positions = [
-        p
-        for p in positions
-        if len(str(p.code or "").strip()) == 6 and str(p.code).isdigit()
+        p for p in positions if len(str(p.code or "").strip()) == 6 and str(p.code).isdigit()
     ]
     if not valid_positions:
         return out, errs
@@ -915,7 +919,8 @@ def fetch_kline_eastmoney(
     r = requests.get(url, params=params, headers=headers, timeout=10)
     r.raise_for_status()
     payload = r.json()
-    kline = (payload.get("data") or {}).get("kline") or []
+    data = payload.get("data") or {}
+    kline = data.get("klines") or data.get("kline") or []
     out: List[Tuple[str, float]] = []
     for item in kline:
         if not isinstance(item, str):
@@ -928,6 +933,8 @@ def fetch_kline_eastmoney(
         if not td or close is None:
             continue
         out.append((td, float(close)))
+    if not out:
+        raise ValueError("东方财富历史K线为空")
     return out
 
 
@@ -955,6 +962,8 @@ def fetch_kline_tencent(position: Position, *, limit: int = 120) -> List[Tuple[s
         if not td or close is None:
             continue
         out.append((td, float(close)))
+    if not out:
+        raise ValueError("腾讯历史K线为空")
     return out
 
 
@@ -1859,7 +1868,7 @@ def compute_snapshot(
 
     dpnl_total = None
     dpnl_total_pct = None
-    if known_prev_value > 0:
+    if known_prev_value > 0 and dpnl_count > 0:
         dpnl_total = known_today_value_for_prev - known_prev_value
         dpnl_total_pct = dpnl_total / known_prev_value * 100
 
@@ -1964,107 +1973,16 @@ def _is_weekend_trade_date(trade_date: str) -> bool:
     return _is_weekend(d)
 
 
-def encode_daily_record(record: Dict[str, Any]) -> str:
-    packed = zlib.compress(_json_canonical_bytes(record), level=9)
-    payload = base64.urlsafe_b64encode(packed).decode("ascii")
-    return f"{_PTD_MAGIC}:{payload}"
+def encode_daily_record(record: Dict[str, Any], out_path: Optional[Path] = None) -> str:
+    return record_store.encode_record(record, out_path)
 
 
 def decode_daily_record(line: str) -> Dict[str, Any]:
-    s = line.strip()
-    if not s:
-        raise ValueError("empty line")
-    if s.startswith(f"{_PTD_MAGIC}:"):
-        s = s[len(_PTD_MAGIC) + 1 :]
-    packed = base64.urlsafe_b64decode(s.encode("ascii"))
-    raw = zlib.decompress(packed)
-    return json.loads(raw.decode("utf-8"))
+    return record_store.decode_record(line)
 
 
 def load_daily_records(in_path: Path) -> List[Dict[str, Any]]:
-    if not in_path.exists():
-        raise FileNotFoundError(str(in_path))
-
-    def _normalize_trade_date(td: str) -> str:
-        s = str(td or "").strip()
-        if not s:
-            return ""
-        try:
-            d = date.fromisoformat(s)
-        except Exception:
-            return s
-        if _is_weekend(d):
-            return _last_weekday(d).isoformat()
-        return s
-
-    def _ma_score(record: Dict[str, Any]) -> int:
-        rows = record.get("rows") or []
-        if not isinstance(rows, list):
-            return 0
-        score = 0
-        for rr in rows:
-            if not isinstance(rr, dict):
-                continue
-            for k in ("ma5", "ma10", "ma30"):
-                if _to_float(rr.get(k)) is not None:
-                    score += 1
-        return score
-
-    def _row_count(record: Dict[str, Any]) -> int:
-        rows = record.get("rows") or []
-        return len(rows) if isinstance(rows, list) else 0
-
-    def _ts_key(record: Dict[str, Any]) -> float:
-        ts = str(record.get("ts") or "").strip()
-        if not ts:
-            return 0.0
-        try:
-            return datetime.fromisoformat(ts).timestamp()
-        except Exception:
-            return 0.0
-
-    def _pick_better(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
-        # Prefer records with more MA fields filled; then more rows; then newer ts.
-        sa, sb = _ma_score(a), _ma_score(b)
-        if sa != sb:
-            return a if sa > sb else b
-        ra, rb = _row_count(a), _row_count(b)
-        if ra != rb:
-            return a if ra > rb else b
-        ta, tb = _ts_key(a), _ts_key(b)
-        return a if ta >= tb else b
-
-    raw_records: List[Dict[str, Any]] = []
-    with in_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = decode_daily_record(line)
-            except Exception:
-                continue
-            td = _normalize_trade_date(str(rec.get("trade_date") or "").strip())
-            if td:
-                rec["trade_date"] = td
-            raw_records.append(rec)
-
-    if not raw_records:
-        return []
-
-    # Deduplicate by trade_date (prefer records with more MA fields filled).
-    by_date: Dict[str, Dict[str, Any]] = {}
-    for r in raw_records:
-        td = str(r.get("trade_date") or "").strip()
-        if not td:
-            continue
-        prev = by_date.get(td)
-        by_date[td] = r if prev is None else _pick_better(prev, r)
-
-    if not by_date:
-        return raw_records
-
-    return [by_date[td] for td in sorted(by_date.keys())]
+    return record_store.load_records(in_path)
 
 
 def _parse_symbol_like(text: str) -> Tuple[str, str]:
@@ -2182,6 +2100,85 @@ def _sma(values: List[float], window: int) -> Optional[float]:
         return None
     tail = values[-window:]
     return sum(tail) / float(window)
+
+
+def ma60_reference_values(
+    history: List[Tuple[str, float]], cutoff: str
+) -> Dict[str, Any]:
+    """Use 60 completed, distinct trading-day qfq closes, never a live quote."""
+    by_date: Dict[str, float] = {}
+    for raw_day, raw_close in history:
+        day = date.fromisoformat(str(raw_day))
+        if day.isoformat() > cutoff or _is_weekend(day):
+            continue
+        close = float(raw_close)
+        if not math.isfinite(close) or close <= 0:
+            raise ValueError(f"{day} 的前复权收盘价无效")
+        by_date[day.isoformat()] = close
+    points = sorted(by_date.items())
+    value = _sma([close for _, close in points], 60)
+    return {
+        "ma60": value,
+        "ma60_lower": None if value is None else value * 0.97,
+        "ma60_upper": None if value is None else value * 1.05,
+        "ma60_date": points[-1][0] if points else None,
+        "ma60_adjustment": "qfq",
+        "ma60_error": None if value is not None else f"完整日K不足60日（{len(points)}日）",
+    }
+
+
+_MA60_HISTORY_CACHE: Dict[
+    Tuple[str, str, str, str], Tuple[float, List[Tuple[str, float]], Optional[str]]
+] = {}
+
+
+def attach_ma60_references(
+    snapshot: Dict[str, Any], positions: Iterable[Position],
+    *, provider: str = "auto", now: Optional[datetime] = None,
+) -> None:
+    """Attach the selected ETFs' references without using unadjusted account logs.
+
+    Before 15:05 use the last completed session. Cache keys change on a new
+    calendar day (qfq may change on ex-dividend day) and again after the close.
+    """
+    now = now or _now_cn()
+    cutoff = _effective_trade_date_for_close(now)
+    provider = provider.lower().strip()
+    row_symbols = {r.get("symbol") for r in snapshot.get("rows") or []}
+    selected = {p.symbol: p for p in positions
+                if p.symbol in MA60_REFERENCE_SYMBOLS and p.symbol in row_symbols}
+    if not selected:
+        return
+
+    def calculate(p: Position) -> Tuple[str, Dict[str, Any]]:
+        key = (p.symbol, provider, now.date().isoformat(), cutoff)
+        stamp = time.monotonic()
+        cached = _MA60_HISTORY_CACHE.get(key)
+        ttl = 60 if cached and cached[2] else 300
+        if cached is not None and stamp - cached[0] < ttl:
+            _, history, error = cached
+        else:
+            try:
+                history, error = fetch_kline(p, provider, limit=125)
+            except Exception as exc:
+                history, error = [], str(exc)
+            _MA60_HISTORY_CACHE[key] = (stamp, history, error)
+        try:
+            result = ma60_reference_values(history, cutoff)
+        except (ValueError, TypeError, OverflowError) as exc:
+            result = ma60_reference_values([], cutoff)
+            error = str(exc)
+        if error and result["ma60"] is None:
+            result["ma60_error"] = f"前复权日K不可用：{error}"
+        return p.symbol, result
+
+    with ThreadPoolExecutor(max_workers=min(4, len(selected))) as pool:
+        values = dict(pool.map(calculate, selected.values()))
+    for row in snapshot.get("rows") or []:
+        if row.get("symbol") in values:
+            for field in ("ma5", "ma10", "ma30"):
+                row.pop(field, None)
+            row.update(values[row["symbol"]])
 
 
 # Fund NAV history is shared by close/watch calls in one process. A short
@@ -2325,28 +2322,14 @@ def _compute_off_mas(
 
 
 def append_daily_log(out_path: Path, record: Dict[str, Any], *, force: bool) -> bool:
-    ensure_parent(out_path)
-    if out_path.exists() and not force:
-        try:
-            existing = load_daily_records(out_path)
-        except Exception:
-            existing = []
-        td = record.get("trade_date")
-        for r in existing:
-            if r.get("trade_date") == td:
-                return False
-
-    line = encode_daily_record(record)
-    with out_path.open("a", encoding="utf-8") as f:
-        f.write(line + "\n")
-    return True
+    return record_store.append_record(out_path, record, force=force)
 
 
 def render_table(
     snapshot: Dict[str, Any],
     daily_records: Optional[List[Dict[str, Any]]] = None,
 ) -> Any:
-    def _new_table(title: str) -> Table:
+    def _new_table(title: str, *, reference: bool = False) -> Table:
         t = Table(
             title=title,
             box=box.SIMPLE_HEAVY,
@@ -2362,18 +2345,19 @@ def render_table(
         t.add_column("Weight", justify="right", min_width=7)
         t.add_column("UPnL", justify="right", min_width=10)
         t.add_column("UPnL%", justify="right", min_width=7)
-        t.add_column("MA5", justify="right", min_width=7)
-        t.add_column("MA10", justify="right", min_width=7)
-        t.add_column("MA30", justify="right", min_width=7)
+        for label in (("MA60-3%", "MA60", "MA60+5%") if reference else ("MA5", "MA10", "MA30")):
+            t.add_column(label, justify="right", min_width=7)
+        if reference:
+            t.add_column("AsOf", min_width=10)
         return t
 
-    def _add_rows(t: Table, rows: List[Dict[str, Any]]) -> None:
+    def _add_rows(t: Table, rows: List[Dict[str, Any]], *, reference: bool = False) -> None:
         for r in rows:
             upnl = r.get("unreal_pnl")
             upnl_pct = r.get("unreal_pnl_pct")
             weight = _to_float(r.get("weight"))
             weight_text = "-" if weight is None else f"{weight:.1f}%"
-            t.add_row(
+            cells = [
                 r["symbol"],
                 r.get("name", "") or "",
                 _fmt_num(r.get("price"), 3),
@@ -2383,10 +2367,12 @@ def render_table(
                 weight_text,
                 "-" if upnl is None else f"{upnl:+.2f}",
                 "-" if upnl_pct is None else f"{upnl_pct:+.2f}%",
-                _fmt_num(r.get("ma5"), 3),
-                _fmt_num(r.get("ma10"), 3),
-                _fmt_num(r.get("ma30"), 3),
-            )
+            ]
+            fields = MA60_REFERENCE_FIELDS if reference else ("ma5", "ma10", "ma30")
+            cells.extend(_fmt_num(r.get(field), 3) for field in fields)
+            if reference:
+                cells.append(str(r.get("ma60_date") or "-"))
+            t.add_row(*cells)
 
     main_rows = sorted(
         list(snapshot.get("rows") or []),
@@ -2400,7 +2386,8 @@ def render_table(
     )
 
     t = _new_table(f"Portfolio @ {snapshot['ts']}")
-    _add_rows(t, main_rows)
+    reference_rows = [r for r in main_rows if r.get("symbol") in MA60_REFERENCE_SYMBOLS]
+    _add_rows(t, [r for r in main_rows if r.get("symbol") not in MA60_REFERENCE_SYMBOLS])
 
     total_pnl = snapshot.get("total_pnl")
     total_pnl_pct = snapshot.get("total_pnl_pct")
@@ -2463,6 +2450,16 @@ def render_table(
                     f"{_fmt_num(bm_high, 2)}/{_fmt_num(bm_low, 2)}"
                 )
 
+    tables = [t]
+    if reference_rows:
+        tref = _new_table("红利 / 价值参考", reference=True)
+        _add_rows(tref, reference_rows, reference=True)
+        tref.caption = "前复权最近60个完整交易日；盘中不含当日。仅作价格参考。"
+        unavailable = [r["symbol"] for r in reference_rows if r.get("ma60") is None]
+        if unavailable:
+            tref.caption += " 数据不足或不可用：" + ", ".join(unavailable)
+        tables.append(tref)
+
     off_total_value = _to_float(snapshot.get("off_total_value"))
     if off_rows:
         off_total_pnl = _to_float(snapshot.get("off_total_pnl"))
@@ -2484,7 +2481,7 @@ def render_table(
         off_ma_err = str(snapshot.get("off_ma_error") or "").strip()
         if off_ma_err:
             toff.caption += f"   OffMAWarn: {off_ma_err}"
-        return Group(t, toff)
+        return Group(*tables, toff)
 
     off_err = str(snapshot.get("off_error") or "").strip()
     if off_err:
@@ -2492,7 +2489,7 @@ def render_table(
     off_ma_err = str(snapshot.get("off_ma_error") or "").strip()
     if off_ma_err:
         t.caption += f"   OffMAWarn: {off_ma_err}"
-    return t
+    return Group(*tables) if reference_rows else t
 
 
 def ensure_parent(path: Path) -> None:
@@ -2627,7 +2624,7 @@ def cmd_close(args: argparse.Namespace) -> int:
             existing_by_date[td] = r
     existing_record = existing_by_date.get(trade_date)
 
-    # Compute MA5/10/30 (prefer local daily logs; otherwise backfill with history K-line).
+    # Ordinary equities use MA5/10/30; selected ETFs use qfq MA60 references.
     rows = snapshot.get("rows") or []
     kline_errors: Dict[str, str] = {}
     if not bool(getattr(args, "no_ma", False)):
@@ -2639,7 +2636,8 @@ def cmd_close(args: argparse.Namespace) -> int:
         prior_records = [
             r
             for r in existing_records
-            if not _is_weekend_trade_date(str(r.get("trade_date") or ""))
+            if str(r.get("trade_date") or "") < trade_date
+            and not _is_weekend_trade_date(str(r.get("trade_date") or ""))
         ]
         close_series_by_symbol = _build_close_series_from_daily_records(prior_records)
         pos_by_symbol = {p.symbol: p for p in cfg.positions}
@@ -2649,6 +2647,8 @@ def cmd_close(args: argparse.Namespace) -> int:
             if not isinstance(r, dict):
                 continue
             symbol = str(r.get("symbol") or "").strip()
+            if symbol in MA60_REFERENCE_SYMBOLS:
+                continue
             price = _to_float(r.get("price"))
             if not symbol or price is None:
                 r["ma5"] = None
@@ -2680,9 +2680,14 @@ def cmd_close(args: argparse.Namespace) -> int:
             r["ma10"] = _sma(series, 10)
             r["ma30"] = _sma(series, 30)
 
-    # If the record already exists and we're not forcing, allow an "update" write only when it
-    # actually fills missing MA fields.
-    should_update = False
+        attach_ma60_references(snapshot, cfg.positions, provider=ma_provider, now=ts_cn)
+        for r in rows:
+            if r.get("ma60_error"):
+                kline_errors[r["symbol"]] = r["ma60_error"]
+
+    # A real account close may supersede a market-only backfill. Otherwise an
+    # automatic revision must add missing MA/turnover information.
+    should_update = bool(existing_record and existing_record.get("market_data_only") is True)
     if existing_record is not None and not bool(args.force):
         prev_ma_by_symbol: Dict[str, Dict[str, Optional[float]]] = {}
         previous_rows = list(existing_record.get("rows") or [])
@@ -2697,6 +2702,7 @@ def cmd_close(args: argparse.Namespace) -> int:
                 "ma5": _to_float(rr.get("ma5")),
                 "ma10": _to_float(rr.get("ma10")),
                 "ma30": _to_float(rr.get("ma30")),
+                **{k: _to_float(rr.get(k)) for k in MA60_REFERENCE_FIELDS},
                 "volume": _to_float(rr.get("volume")),
                 "amount": _to_float(rr.get("amount")),
             }
@@ -2713,6 +2719,7 @@ def cmd_close(args: argparse.Namespace) -> int:
                 "ma5": _to_float(rr.get("ma5")),
                 "ma10": _to_float(rr.get("ma10")),
                 "ma30": _to_float(rr.get("ma30")),
+                **{k: _to_float(rr.get(k)) for k in MA60_REFERENCE_FIELDS},
                 "volume": _to_float(rr.get("volume")),
                 "amount": _to_float(rr.get("amount")),
             }
@@ -2726,7 +2733,7 @@ def cmd_close(args: argparse.Namespace) -> int:
                     "amount": None,
                 },
             )
-            for k in ("ma5", "ma10", "ma30"):
+            for k in ("ma5", "ma10", "ma30", *MA60_REFERENCE_FIELDS):
                 if prev.get(k) is None and cur.get(k) is not None:
                     should_update = True
                     break
@@ -2748,7 +2755,7 @@ def cmd_close(args: argparse.Namespace) -> int:
     record = {
         "v": 1,
         "trade_date": trade_date,
-        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "ts": ts_cn.isoformat(timespec="seconds"),
         "provider_requested": str(args.provider),
         "provider_used": provider_used,
         "config_digest": _config_digest(cfg_path),
@@ -2756,6 +2763,8 @@ def cmd_close(args: argparse.Namespace) -> int:
         "total_value": snapshot.get("total_value"),
         "day_pnl": snapshot.get("day_pnl"),
         "day_pnl_pct": snapshot.get("day_pnl_pct"),
+        "day_pnl_count": snapshot.get("day_pnl_count"),
+        "active_count": snapshot.get("active_count"),
         "total_pnl": snapshot.get("total_pnl"),
         "total_pnl_pct": snapshot.get("total_pnl_pct"),
         "upnl_total": snapshot.get("upnl_total"),
@@ -2794,7 +2803,7 @@ def cmd_close(args: argparse.Namespace) -> int:
         if not args.quiet:
             console.print(
                 f"[yellow]当天记录已存在（trade_date={record['trade_date']}），已跳过。"
-                f"如需覆盖请加 --force。[/yellow]"
+                f"如需追加修订版本请加 --force。[/yellow]"
             )
             for msg in auto_add_msgs:
                 console.print(f"[green]自动定投[/green] {msg}")
@@ -2883,15 +2892,21 @@ def cmd_daily(args: argparse.Namespace) -> int:
             console.print_json(data=r)
         return 0
 
+    from record_tools import daily_summary
+
     for r in show:
         td = r.get("trade_date") or "-"
+        summary = daily_summary(r, 1)
+        if r.get("market_data_only") is True:
+            console.print(f"{td}  市场补录  " + summary["issues"], markup=False)
+            continue
         tv = r.get("total_value")
-        day_pnl = r.get("day_pnl")
+        day_pnl = summary["holding_day_pnl_estimate"]
         day_pnl_pct = r.get("day_pnl_pct")
-        if day_pnl is None:
-            day_pnl = r.get("dpnl_total")
         if day_pnl_pct is None:
             day_pnl_pct = r.get("dpnl_total_pct")
+        if day_pnl is None:
+            day_pnl_pct = None
         total_pnl = r.get("total_pnl")
         total_pnl_pct = r.get("total_pnl_pct")
         if total_pnl is None:
@@ -2903,15 +2918,17 @@ def cmd_daily(args: argparse.Namespace) -> int:
         off_pnl_pct = _to_float(r.get("off_total_pnl_pct"))
         off_value_label = _off_value_label(r.get("off_rows") or [])
         console.print(
-            f"{td}  total={_fmt_num(tv, 2)}  "
-            f"DayPnL={_fmt_signed(day_pnl, 2)} ({_fmt_pct(day_pnl_pct)})  "
-            f"TotalPnL={_fmt_signed(total_pnl, 2)} ({_fmt_pct(total_pnl_pct)})"
+            f"{td}  场内资产={_fmt_num(tv, 2)}  "
+            f"持仓当日估算={_fmt_signed(day_pnl, 2)} ({_fmt_pct(day_pnl_pct)})  "
+            f"浮盈亏={_fmt_signed(total_pnl, 2)} ({_fmt_pct(total_pnl_pct)})"
             + (
                 ""
                 if off_tv is None or off_tv <= 0
                 else f"  {off_value_label}={_fmt_num(off_tv, 2)} OffPnL={_fmt_signed(off_pnl, 2)} ({_fmt_pct(off_pnl_pct)})"
             )
         )
+        if summary["issues"]:
+            console.print("  提示：" + summary["issues"], markup=False)
 
     return 0
 
@@ -3424,6 +3441,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
             if not isinstance(r, dict):
                 continue
             sym = str(r.get("symbol") or "").strip()
+            if sym in MA60_REFERENCE_SYMBOLS:
+                continue
             closes = close_series_by_symbol.get(sym, [])
             fallback = last_ma_by_symbol.get(sym, {})
 
@@ -3433,6 +3452,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             r["ma5"] = fallback.get("ma5") if ma5 is None else ma5
             r["ma10"] = fallback.get("ma10") if ma10 is None else ma10
             r["ma30"] = fallback.get("ma30") if ma30 is None else ma30
+        attach_ma60_references(snapshot, cfg.positions, provider=args.provider)
         if log_path and not args.no_log:
             append_snapshot_csv(log_path, snapshot)
         return render_table(snapshot, daily_records), None
@@ -3527,7 +3547,7 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--log", default="data/snapshots.csv", help="快照 CSV 路径")
     w.add_argument(
         "--daily",
-        default="data/.pt_daily.dat",
+        default=record_store.DEFAULT_DAILY,
         help="close 日志文件（用于计算 MA5/10/30；不存在则显示 -）",
     )
     w.add_argument(
@@ -3550,10 +3570,10 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--out", default="charts", help="输出目录")
     pl.set_defaults(func=cmd_plot)
 
-    c = sub.add_parser("close", help="收盘后记录一条「隐秘」日快照")
+    c = sub.add_parser("close", help="收盘后记录可读日快照（JSONL）")
     c.add_argument("--config", default="portfolio.json", help="组合配置 JSON")
     c.add_argument("--provider", default="auto", help="auto/eastmoney/tencent")
-    c.add_argument("--out", default="data/.pt_daily.dat", help="输出文件（每行一条）")
+    c.add_argument("--out", default=record_store.DEFAULT_DAILY, help="输出文件（每行一条）")
     c.add_argument(
         "--cash",
         type=float,
@@ -3563,7 +3583,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument(
         "--no-ma",
         action="store_true",
-        help="不计算 MA5/10/30（默认会尝试用 close 日志+历史 K 线回填）",
+        help="不计算 MA5/10/30 或红利/价值 MA60 参考线",
     )
     c.add_argument(
         "--allow-open",
@@ -3572,7 +3592,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     c.add_argument("--ma-provider", default="auto", help="MA 历史数据源：auto/eastmoney/tencent")
     c.add_argument("--ma-days", type=int, default=60, help="MA 回填历史天数（至少 30）")
-    c.add_argument("--force", action="store_true", help="允许同一 trade_date 重复写入")
+    c.add_argument("--force", action="store_true", help="追加当日修订版本（保留旧版，查看时取最新账户记录）")
     c.add_argument("--quiet", action="store_true", help="不打印摘要")
     c.add_argument(
         "--no-apply-off-add",
@@ -3582,7 +3602,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.set_defaults(func=cmd_close)
 
     d = sub.add_parser("daily", help="解码并查看 close 日志（可选）")
-    d.add_argument("--file", default="data/.pt_daily.dat", help="close 输出文件")
+    d.add_argument("--file", default=record_store.DEFAULT_DAILY, help="close 输出文件")
     d.add_argument("--tail", type=int, default=10, help="展示最近 N 条（0=全部）")
     d.add_argument("--json", action="store_true", help="输出可读 JSON")
     d.set_defaults(func=cmd_daily)
@@ -3593,7 +3613,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="portfolio.json",
         help="组合配置 JSON（用于 code->exchange 解析）",
     )
-    lo.add_argument("--file", default="data/.pt_daily.dat", help="close 输出文件")
+    lo.add_argument("--file", default=record_store.DEFAULT_DAILY, help="close 输出文件")
     lo.add_argument("--days", type=int, default=60, help="窗口：最近 N 个交易日")
     lo.add_argument("--all", action="store_true", help="对配置中的所有持仓计算")
     lo.add_argument("--symbol", default="", help="单个标的（示例：SZ159852 或 159852.SZ）")

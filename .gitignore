@@ -1,7 +1,24 @@
 # --- 个人/敏感数据（千万别提交）---
 portfolio.json
+portfolio.*.json
+!portfolio.example.json
 data/
 charts/
+backups/
+reports/
+journal/
+TRADING_PLAN.md
+docs/*REVIEW*.md
+docs/LI_DAXIAO_ESSENTIALS.md
+docs/INDEX_SELECTION_*.md
+docs/NETWORK_DIAGNOSTIC.md
+codex_web.command
+.*.lock
+.env
+.env.*
+!.env.example
+*.pem
+*.key
 *.bak
 *.bak_*
 
@@ -12,6 +29,7 @@ __pycache__/
 *.so
 .Python
 .venv/
+.venv.broken-*/
 venv/
 env/
 ENV/

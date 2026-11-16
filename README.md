@@ -1,222 +1,122 @@
-# Portfolio Tracker — ETF 组合实时跟踪
+# Portfolio Tracker — ETF 组合跟踪
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](https://www.python.org/)
-[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-lightgrey.svg)]()
+**做好人，买好股；低估买入红利 ETF，拿着不烧心。**
 
-> A lightweight terminal tool for tracking A-share ETF portfolios in real time — quotes, positions, P&L, moving averages, snapshot logging, and chart generation. Optional Streamlit dashboard included.
+用公开行情跟踪 A 股 ETF 与场外基金，在终端或网页查看价格、持仓、盈亏和均线，记录收盘，补齐漏跑的历史行情。支持 macOS / Linux，使用 Python 3.12+。
 
-这个小工具做两件事：
+这句话是项目的长期投资理念。均线只提供价格观察参考，不能单独判断低估；红利 ETF 同样可能回撤。
 
-1. **实时拉取行情**（无需登录券商），在终端里滚动展示你的 ETF 组合：价格、涨跌幅、仓位权重、浮盈亏。
-2. **记录快照并画图**：把轮询到的快照写入 CSV，然后一键生成「组合净值线」和「各持仓权重线」。
-
-> 说明：使用的是公开行情接口（非官方），接口可能随时变更/限频；请把轮询频率控制在合理范围（例如 3–10 秒）。
-
-## 快速开始
+## 开始使用
 
 ```bash
+git clone https://github.com/Shareyjp/portfolio-tracker.git
 cd portfolio-tracker
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 cp portfolio.example.json portfolio.json
 ```
 
-### macOS 常见问题：`pip` 报 SSL 证书校验失败
-
-如果你看到类似 `SSLCertVerificationError: certificate verify failed`，通常是 Python 没拿到系统根证书。先在同一个终端里执行：
+编辑 `portfolio.json` 中的现金、份额与单位成本。示例持仓均为零，定投默认关闭；0 份标的可作为观察项。
 
 ```bash
-export SSL_CERT_FILE=/etc/ssl/cert.pem
-export REQUESTS_CA_BUNDLE=/etc/ssl/cert.pem
-pip install -r requirements.txt
-```
-
-仍不行的话，运行 Python 自带的证书修复脚本（按你的 Python 版本改路径）：
-
-```bash
-/Applications/Python\ 3.12/Install\ Certificates.command
-```
-
-编辑 `portfolio-tracker/portfolio.json`，把你的**份额**（`shares`）和**成本**（`cost`，可选）填进去。
-
-如果你在 `positions[].name` 里写了自定义名称，界面会优先显示这个名称（不会被行情源返回的官方简称覆盖）。
-
-### 1) 终端实时看盘 + 记录快照
-
-```bash
-python pt.py watch --config portfolio.json --interval 5 --provider auto --log data/snapshots.csv
-```
-
-表格最右侧会显示 `MA5/MA10/MA30`。这些均线来自你的 `close` 日快照：如果本地记录不够，`close` 会尝试用历史 K 线回填（默认拉近 60 个交易日），通常不用等攒够 30 天；拉取失败/没跑过 `close` 时会显示 `-`。
-
-现在 `watch`/`quote_once` 走的是简洁口径：
-
-- 主表展示价格、涨跌、份额、市值、`TotalPnL`、`DayPnL`、`MA5/10/30`
-- 标题汇总展示现金/总资产/`TotalPnL`/`DayPnL`
-- 若开启了 `--benchmark`（默认 `SH000001`），会展示指数：点位、实时涨跌、`O/H/L`
-
-如果你有场外基金，也可以在配置里加 `off_positions`。终端会附加展示场外基金（`OFxxxxxx`），并在标题里显示 `Off(est)`（盘中估值）、`Off(nav)`（确认净值）或 `Off(mix)`（混合来源），以及 `OffPnL`、`OffDay`。
-
-场外基金优先使用新浪盘中估值；新浪未覆盖或非当日数据时，自动回退东财最新确认净值。QDII 等不提供盘中估值的基金通常会触发回退，因此组合汇总可能显示 `Off(mix)`。
-
-如果你不想频繁改 `portfolio.json`，也可以临时覆盖现金：
-
-```bash
-CASH=9200 sh quote_once.sh
-```
-
-只拉一次（不循环）：
-
-```bash
+# 看一次行情；省略 --once 可持续刷新
 python pt.py watch --config portfolio.json --once
+
+# 网页面板
+python -m pip install -r requirements-dashboard.txt
+streamlit run streamlit_app.py --server.address 127.0.0.1
 ```
 
-也可以一键拉一次（自动处理 venv/依赖，macOS 可双击）：
+macOS 可双击 `pt.command` 打开菜单，或使用 `quote_once.command`、`run_dashboard.command`、`log_close.command`。Linux 可运行对应的 `bash *.sh`。入口会复用可用的 `.venv`，缺失时创建，失效时先备份再重建。可用 `PROJECT_PYTHON=/path/to/python3` 指定 Python。
 
-- `portfolio-tracker/quote_once.command`
-- `portfolio-tracker/pt.command`（菜单：quote/watch/close/brief/plot）
+首次预览行情和网页可使用示例配置；正式收盘记录需要先建立自己的配置。公开行情接口可能变更或限频，建议刷新间隔 5 秒以上。
 
-### 1.5)（可选）收盘后记录一条「隐秘」日快照
+## 价格与均线
 
-收盘后运行一次，把当日快照写入一个**不太好直接看懂**的行文件（默认：`data/.pt_daily.dat`）：
+- 普通场内标的在终端显示 MA5 / MA10 / MA30。
+- `SH512890`、`SZ159263`、`SH515180`、`SH561580` 单独显示 **MA60−3% / MA60 / MA60+5%**，零份额观察项也显示。
+- MA60 使用前复权日 K 的最近 60 个完整交易日；15:05 前排除当日未完成 K 线，并显示实际截止日期。
+- 少于 60 个有效交易日或数据源失败时留空，不用短期均线替代。终端与网页共用计算逻辑。
+- 场外基金区分盘中估值 `Off(est)`、确认净值 `Off(nav)` 与混合来源 `Off(mix)`；QDII 净值可能延后发布。
+
+均线三档不会触发买卖。持仓当日估算与账面浮盈亏也不等于包含历史卖出、分红和出入金的累计投资收益。
+
+## 收盘与漏跑补录
+
+当日收盘后运行：
 
 ```bash
-python pt.py close --config portfolio.json --provider auto
+python pt.py close --config portfolio.json --no-apply-off-add
 ```
 
-提示：
-- `close` 会把周末视为「最近一个交易日」（例如周六运行会记到周五），避免生成非交易日记录。
-- 交易时段默认会跳过（避免把盘中数据当成收盘）；如需强制写入可加 `--allow-open`。
+这条命令只记录快照。若配置了 `daily_add` / `weekly_add`，去掉 `--no-apply-off-add` 会按当次场外价格**自动记账到本地份额和成本**，并按交易日防重；这不会向券商或基金平台下单。自动记账可能使用估值，应按真实确认份额核对。
 
-`close` 默认会额外计算并写入各持仓的 `MA5/MA10/MA30`（必要时会拉历史 K 线回填）。如需关闭：
+交易时段默认不写收盘记录。`--force` 追加同日修订、保留旧版，不是删除原记录。报价入口会提示最近应完成交易日的快照是否完整。
+
+漏跑并跨日后，运行历史补录：
 
 ```bash
-python pt.py close --no-ma
+python backfill_market.py --dry-run
+python backfill_market.py
+# 也可用 --end YYYY-MM-DD 限定截止日
 ```
 
-`close` 会把当次快照写入日记录，并在终端打印 `DayPnL` + `TotalPnL`（如果配置了 `off_positions`，也会附带场外估值汇总）。
+补录根据指数历史日 K 识别交易日，只补不复权收盘行情及确认净值；历史份额、现金和盈亏保持未知，不补记定投。场内行情不完整时停止写入，场外未发布净值标记为待补，下次运行会重查。写入前自动备份，重复运行防重。
 
-如果 `off_positions` 里配置了 `daily_add` / `weekly_add`，`close` 结束时会按当次场外价格自动把定投金额落到 `portfolio.json` 的 `shares/cost`（同一 `trade_date` 自动防重，不会重复累计）。如果要临时跳过某个交易日，可在对应标的上加 `skip_auto_add_trade_dates: ["YYYY-MM-DD"]`。
-
-如需临时关闭自动落地：
+历史市场补录保留 MA5 / MA10 / MA30 的原始口径，不将其改名冒充前复权 MA60；实时面板会重新计算上述四只标的的 MA60。
 
 ```bash
-python pt.py close --no-apply-off-add
+python pt.py daily --tail 5
+python record_tools.py report
 ```
 
-如果你这边 Eastmoney 拉不通，可以试试指定腾讯源：
+生成的 `reports/overview.md`、`reports/daily.csv` 与 `reports/audit.json` 分别提供账户总览、日汇总和记录检查。没有历史记录时，总览显示“无”，不生成虚构行情。
+
+## 数据文件与升级
+
+| 文件 | 用途 |
+|---|---|
+| `portfolio.json` | 自己的现金、持仓、成本和定投设置 |
+| `data/daily.jsonl` | 收盘原始记录及修订版本 |
+| `data/snapshots.csv` | 看盘时保存的采样 |
+| `backups/` | 修改前备份，供核对与恢复 |
+| `reports/` | 可重新生成的报告 |
+
+这些个人数据默认由 `.gitignore` 排除。可在本地另外维护 `journal/` 与 `TRADING_PLAN.md`，同样不会进入代码提交。
+
+旧版使用 `data/.pt_daily.dat`。**已有历史数据的用户应先完成迁移，再运行新版本收盘**：
 
 ```bash
-python pt.py close --ma-provider tencent
+python record_tools.py organize
+python record_tools.py organize --apply
 ```
 
-查看最近记录（可选）：
+迁移保留全部原始版本、先备份，并将旧路径保留为兼容链接。两个文件已经存在且内容冲突时会停止，避免覆盖。详见 [记录口径](docs/RECORDS.md) 和 [升级与开发流程](docs/UPGRADING.md)。
 
-```bash
-python pt.py daily --tail 10
-```
-
-macOS 也可以双击运行：
-
-- `portfolio-tracker/log_close.command`
-
-### 1.6)（可选）看「近 N 日前低」还有多远
-
-先确保你每天收盘后都跑过 `close`（累计越久越准）。然后用 `low` 从 `data/.pt_daily.dat` 里算：
-
-```bash
-python pt.py low --code 159852 --days 60
-```
-
-也可以对配置里的全部持仓一起算：
-
-```bash
-python pt.py low --all --days 60
-```
-
-### 1.7)（可选）生成「更贴近持仓」的近 N 日简报（成分股/公告/业绩/产业新闻）
+## 其他入口
 
 ```bash
 python pt.py brief --config portfolio.json --days 7
-```
-
-说明：
-- 会先拉取每个 ETF 的**前 N 大成分股**（默认 10，口径=基金最新披露；来源：Eastmoney fundf10，非官方接口）。
-- 再从**前 `--scan` 大成分股**里抓取近 N 日公司公告，并按关键词把公告拆成「公司公告 / 业绩相关」各取 Top3（默认）。
-- 「产业新闻」为关键词搜索（best-effort）：可能抓不到、也可能因页面结构变更而失效。
-- 默认启用 HTTP 缓存：`data/.pt_cache`，减少重复请求；离线复盘可用 `--offline`（需缓存命中）。
-
-也可以一键运行（自动处理 venv/依赖，macOS 可双击）：
-
-- `portfolio-tracker/brief_7d.command`
-
-### 2) 从快照生成走势图
-
-```bash
+python pt.py low --all --days 60
 python pt.py plot --log data/snapshots.csv --out charts
-open charts/portfolio_value.png
-open charts/weights.png
 ```
 
-## 可选：用 Streamlit 做成网页仪表盘（自动刷新）
+简报使用公开成分股、公告及新闻接口，结果受源站可用性影响。网页图表展示本次会话的采样，不当作完整历史净值。
+
+## 开发与检查
 
 ```bash
-pip install -r requirements-dashboard.txt
-streamlit run streamlit_app.py
+python -m pip install -r requirements-dashboard.txt
+python -m unittest discover -s tests -v
 ```
 
-也可以直接双击运行（macOS）：
+GitHub Actions 在 Linux / macOS 与不同 Python 版本上执行检查。测试使用临时目录及模拟行情，不接触真实账户。更新内容见 [CHANGELOG](CHANGELOG.md)。
 
-- `portfolio-tracker/run_dashboard.command`
+遇到证书错误时，先检查 Python 的证书安装；macOS 启动入口会在系统证书存在时使用它。网络代理不可用、DNS 失败或接口限流应分别排查，不要关闭 HTTPS 证书校验。
 
-如果启动时出现 `OSError: [Errno 49] Can't assign requested address`，一般是系统禁用了 IPv6 导致绑定 `localhost(::1)` 失败；脚本已强制使用 `127.0.0.1`，也可以手动改用别的端口（例如 `8502`）。
+macOS 手动安装依赖时若出现 `CERTIFICATE_VERIFY_FAILED`，可在系统证书文件存在的情况下指定它：
 
-## 配置格式
-
-见 `portfolio-tracker/portfolio.example.json`。常用字段：
-
-- `cash`：现金（可选）
-- `positions[].exchange`：`SH` 或 `SZ`
-- `positions[].code`：6 位代码（例如 `588200`）
-- `positions[].shares`：持有份额
-- `positions[].cost`：持仓成本（可选，用于估算浮盈亏）
-- `off_positions[]`：场外基金（可选）
-- `off_positions[].code`：6 位基金代码（例如 `161725`）
-- `off_positions[].shares`：持有份额（按你账户口径填写）
-- `off_positions[].cost`：持仓成本（可选，用于估算场外浮盈亏）
-- `off_positions[].daily_add`：每日定投金额（可选；`close` 时自动入账）
-- `off_positions[].weekly_add` + `off_positions[].weekly_day`：每周定投金额与执行日（可选；`weekly_day` 支持 `Thu`/`周四`/`4` 等）
-- `off_positions[].skip_auto_add_trade_dates`：临时跳过自动定投的交易日列表（可选；例如 `["2026-04-02"]`）
-- `off_positions[].dynamic_add*`：仅保留备注，脚本默认不自动执行（规则依赖平台）
-
-## 数据来源 / Data Sources
-
-行情和基础数据来自公开的非官方接口（如 Eastmoney、Sina、Tencent 等）。这些接口**未经任何授权**，可能随时变更、限频或失效。本项目仅做技术演示和个人使用，请勿用于生产或高频商业场景。
-
-## 免责声明 / Disclaimer
-
-本项目仅供学习与个人记账参考，**不构成任何投资建议**。所有数据可能存在延迟、错误或缺失。基于本工具做出的任何投资决策与作者无关，盈亏自负。
-
-This project is provided for educational and personal use only. It is **not financial advice**. Data may be delayed, incorrect, or missing. The authors assume no liability for any investment decisions made using this tool.
-
-## 贡献 / Contributing
-
-欢迎 Issue 和 PR：
-
-- Bug 报告：请尽量附上 Python 版本、操作系统、复现步骤、相关 log。
-- 新功能：建议先开 Issue 讨论一下方向再写代码。
-- 代码风格：尽量保持现有风格；不引入不必要的依赖。
-
-## 社区讨论 / Community
-
-本项目在 [LINUX DO](https://linux.do) 社区开源推广，欢迎佬友们到讨论帖交流、反馈、提建议：
-
-> 讨论帖：[https://linux.do/t/topic/2248259](https://linux.do/t/topic/2248259)
-
-## License
-
-[MIT](./LICENSE) © 2026 Kun Wu
-
-You are free to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of this software, with attribution.
+```bash
+python -m pip install --cert /etc/ssl/cert.pem -r requirements-dashboard.txt
+```
