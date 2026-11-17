@@ -8,5 +8,6 @@
 - Review changes against a clean checkout. Do not run a real `close` command as a smoke test: it writes private account snapshots. Use temporary data or mocks.
 - Keep the macOS `.command` launchers and Bash `.sh` launchers consistent. Existing working Python environments should be reused; broken ones should be backed up before replacement.
 - Confirmed ledger events and materialized balances must remain in one atomic account document. Quotes and pending investment plans must never create fills. Validate the entire batch before applying, deduplicate by source/id, and preserve reversals as events.
+- Accounts without a real ledger retain scheduled off-exchange estimates at close. Record each provisional addition in the same account document, reconcile only with its exact-date confirmed NAV, and preserve the invested cost basis. This is a simulation, never a confirmed broker fill; real-ledger accounts skip it. Viewing quotes may reconcile existing additions but cannot create new ones. Never reconstruct legacy additions without per-event records.
 - Use Chinese commit titles and numbered Chinese bodies explaining concrete behavior changes and validation results.
 - Keep direct dependency constraints and CI checks aligned when updating requirements.

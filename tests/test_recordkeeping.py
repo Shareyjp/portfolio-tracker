@@ -186,24 +186,58 @@ class RecordkeepingTests(unittest.TestCase):
         self.assertIn('321.00', (self.root / 'reports/overview.md').read_text())
         self.assertFalse((self.root / 'portfolio.json').exists())
 
-    def test_auto_add_creates_recoverable_backup_and_remains_idempotent(self):
+    def test_auto_add_estimate_creates_recoverable_pending_entry_and_remains_idempotent(self):
         config = self.root / 'portfolio.json'
         config.write_text(json.dumps({'cash': 500, 'positions': [], 'off_positions': [
             {'code': '002834', 'shares': 100, 'cost': 1, 'daily_add': 100}]}))
         original = config.read_bytes()
-        quotes = {'OF002834': {'price': 1}}
-        with patch.object(pt.market_calendar, 'latest_completed_day', return_value='2026-11-04'):
-            done, warns, error = pt.apply_off_auto_adds(config, quotes, '2026-11-04')
+        quotes = {'OF002834': {'price': 2, 'price_source': 'estimate', 'jzrq': '2026-11-03'}}
+        done, warns, error = pt.apply_off_auto_adds(config, quotes, '2026-11-04')
         self.assertIsNone(error)
         self.assertEqual(len(done), 1)
-        self.assertEqual(json.loads(config.read_text())['off_positions'][0]['shares'], 100)
-        self.assertEqual(len(json.loads(config.read_text())['_plans']), 1)
+        updated = json.loads(config.read_text())['off_positions'][0]
+        self.assertEqual(updated['shares'], 150)
+        self.assertEqual(updated['_auto_add_history'][0]['status'], 'pending')
         files = list((self.root / 'backups').rglob('portfolio.json'))
         self.assertEqual(len(files), 1)
         self.assertEqual(files[0].read_bytes(), original)
-        with patch.object(pt.market_calendar, 'latest_completed_day', return_value='2026-11-04'):
-            self.assertEqual(pt.apply_off_auto_adds(config, quotes, '2026-11-04')[0], [])
+        self.assertEqual(pt.apply_off_auto_adds(config, quotes, '2026-11-04')[0], [])
         self.assertEqual(len(list((self.root / 'backups').rglob('portfolio.json'))), 1)
+
+    def test_pending_auto_add_is_corrected_once_from_exact_date_nav(self):
+        config = self.root / 'portfolio.json'
+        config.write_text(json.dumps({'cash': 500, 'positions': [], 'off_positions': [
+            {'code': '002834', 'shares': 100, 'cost': 1, 'daily_add': 100}]}))
+        pt.apply_off_auto_adds(config, {'OF002834': {'price': 1, 'price_source': 'estimate'}}, '2026-11-04')
+        with patch.object(pt, '_fetch_off_nav_history', return_value=([('2026-11-04', 2)], None)):
+            corrected, waiting, error = pt.correct_pending_off_auto_adds(config)
+        self.assertIsNone(error)
+        self.assertEqual(len(corrected), 1)
+        self.assertEqual(waiting, [])
+        updated = json.loads(config.read_text())['off_positions'][0]
+        self.assertEqual(updated['shares'], 150)
+        self.assertAlmostEqual(updated['cost'], 200 / 150)
+        entry = updated['_auto_add_history'][0]
+        self.assertEqual((entry['status'], entry['confirmed_nav'], entry['confirmed_shares']),
+                         ('confirmed', 2, 50))
+        before_repeat = config.read_bytes()
+        with patch.object(pt, '_fetch_off_nav_history') as fetch:
+            self.assertEqual(pt.correct_pending_off_auto_adds(config), ([], [], None))
+            fetch.assert_not_called()
+        self.assertEqual(config.read_bytes(), before_repeat)
+
+    def test_auto_add_waits_when_exact_nav_date_is_not_published(self):
+        config = self.root / 'portfolio.json'
+        config.write_text(json.dumps({'cash': 500, 'positions': [], 'off_positions': [
+            {'code': '002834', 'shares': 100, 'cost': 1, 'daily_add': 100}]}))
+        pt.apply_off_auto_adds(config, {'OF002834': {'price': 1, 'price_source': 'estimate'}}, '2026-11-04')
+        before = config.read_bytes()
+        with patch.object(pt, '_fetch_off_nav_history', return_value=([('2026-11-03', 2)], None)):
+            corrected, waiting, error = pt.correct_pending_off_auto_adds(config)
+        self.assertIsNone(error)
+        self.assertEqual(corrected, [])
+        self.assertIn('确认净值尚未发布', waiting[0])
+        self.assertEqual(config.read_bytes(), before)
 
     def run_close(self, *extra):
         config = self.root / 'portfolio.json'

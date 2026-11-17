@@ -87,15 +87,16 @@ class AccountSafetyTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(output.exists())
 
-    def test_close_and_duplicate_close_never_book_estimated_fund_purchases(self):
+    def test_close_estimates_fund_purchase_once_and_preserves_pending_correction(self):
         self.raw['off_positions'] = [{'code': '002834', 'shares': 100, 'cost': 1, 'daily_add': 100}]
         self.path.write_text(json.dumps(self.raw))
-        before = self.path.read_bytes()
-        with patch.object(pt, 'fetch_off_quotes', return_value=({'OF002834': {'price': 1, 'price_source': 'estimate'}}, None)), patch.object(pt, '_compute_off_mas', return_value=({}, [])):
+        with patch.object(pt, 'fetch_off_quotes', return_value=({'OF002834': {'price': 1, 'price_source': 'estimate'}}, None)), patch.object(pt, '_compute_off_mas', return_value=({}, [])), patch.object(pt, '_fetch_off_nav_history', return_value=([], 'offline')):
             for _ in range(2):
                 code, output = self.close({'SH512890': {'price': 2, 'quote_time': '2026-11-16T15:00:00+08:00'}})
                 self.assertEqual(code, 0)
-        self.assertEqual(self.path.read_bytes(), before)
+        updated = json.loads(self.path.read_text())['off_positions'][0]
+        self.assertEqual(updated['shares'], 200)
+        self.assertEqual(updated['_auto_add_history'][0]['status'], 'pending')
         self.assertEqual(len(record_store.read_entries(output)[0]), 1)
 
     def test_backfill_finds_interior_gap(self):

@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 
 import record_store
 import market_calendar
+import auto_invest
 from asset_snapshot import compute_snapshot, attach_off_snapshot
 
 try:
@@ -142,13 +143,63 @@ def _is_off_auto_add_skipped(item: Dict[str, Any], trade_date: str) -> bool:
     return False
 
 
-def apply_off_auto_adds(cfg_path, off_quotes, trade_date):
-    """Compatibility API: quotes cannot confirm a trade; only create pending plans."""
-    from transaction_ledger import prepare_plans
+def apply_off_auto_adds(cfg_path, off_quotes, trade_date, *, expected_bytes=None):
+    """Apply a scheduled estimate once; the confirmed NAV later reconciles it."""
     try:
-        plans = prepare_plans(Path(cfg_path), trade_date, apply=True)
-        return [f"{p['symbol']} 待确认金额={p['amount']}" for p in plans], ['已生成计划；请按真实成交确认份额，账户持仓未改变'], None
-    except (ValueError, OSError) as exc:
+        original = Path(cfg_path).read_bytes()
+        if expected_bytes is not None and original != expected_bytes:
+            raise ValueError('账户在获取行情期间发生变化，未暂记定投，请重试')
+        raw = json.loads(original.decode('utf-8-sig'))
+        td = date.fromisoformat(str(trade_date))
+        candidates = []
+        warnings = []
+        for item in raw.get('off_positions', []):
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get('code') or '').strip()
+            if len(code) != 6 or not code.isdigit():
+                continue
+            if _is_off_auto_add_skipped(item, trade_date):
+                continue
+            amount, reasons, item_warnings = _calc_off_auto_add_amount(item, td)
+            warnings.extend(f'OF{code} {message}' for message in item_warnings)
+            if amount <= 0:
+                continue
+            candidates.append({
+                'symbol': f'OF{code}', 'amount': amount,
+                'reasons': reasons, 'quote': off_quotes.get(f'OF{code}') or {},
+            })
+        done, persist_warnings = auto_invest.apply_estimates(
+            Path(cfg_path), trade_date, candidates,
+            datetime.now().astimezone().isoformat(timespec='seconds'),
+            expected_bytes=original,
+        )
+        return done, warnings + persist_warnings, None
+    except (ValueError, OSError, TypeError) as exc:
+        return [], [], str(exc)
+
+
+def correct_pending_off_auto_adds(cfg_path):
+    """Use a fund's exact-date confirmed NAV to reconcile provisional shares."""
+    try:
+        codes = auto_invest.pending_codes(Path(cfg_path))
+        if not codes:
+            return [], [], None
+        histories = {}
+        warnings = []
+        for code in codes:
+            history, error = _fetch_off_nav_history(
+                OffPosition(code, 0), limit=240, refresh=True
+            )
+            histories[f'OF{code}'] = history
+            if error:
+                warnings.append(error)
+        corrected, waiting, error = auto_invest.reconcile_confirmed(
+            Path(cfg_path), histories,
+            datetime.now().astimezone().isoformat(timespec='seconds'),
+        )
+        return corrected, warnings + waiting, error
+    except (ValueError, OSError, TypeError) as exc:
         return [], [], str(exc)
 
 
@@ -1850,13 +1901,13 @@ def _fund_nav_history_from_pingzhongdata(
 
 
 def _fetch_off_nav_history(
-    position: OffPosition, *, limit: int = 120
+    position: OffPosition, *, limit: int = 120, refresh: bool = False
 ) -> Tuple[List[Tuple[str, float]], Optional[str]]:
     """Return cached fund NAV history and a non-fatal error message."""
     code = str(position.code or "").strip()
     now = time.time()
     cached = _OFF_NAV_HISTORY_CACHE.get(code)
-    if cached is not None:
+    if cached is not None and not refresh:
         ts, rows, err = cached
         if now - ts <= _OFF_NAV_HISTORY_CACHE_TTL_SEC:
             return rows[-limit:] if limit > 0 else list(rows), err
@@ -2201,6 +2252,25 @@ def cmd_close(args: argparse.Namespace) -> int:
             console.print(f'[red]{exc}[/red]')
             return 2
 
+    corrections, correction_warnings, correction_error = correct_pending_off_auto_adds(cfg_path)
+    if correction_error:
+        console.print(f'[red]场外定投校正失败：{correction_error}[/red]')
+        return 2
+    cfg_bytes = cfg_path.read_bytes()
+    cfg = validate_config(json.loads(cfg_bytes))
+    if cash_override is not None:
+        try:
+            cfg = replace(cfg, cash=nonnegative(cash_override, 'cash'))
+        except ValueError as exc:
+            console.print(f'[red]{exc}[/red]')
+            return 2
+
+    if not args.quiet:
+        for message in corrections:
+            console.print(f'[green]定投份额校正[/green] {message}')
+        if correction_warnings:
+            console.print('[yellow]定投提示[/yellow] ' + '; '.join(correction_warnings))
+
     ts_cn = _now_cn()
     if _cn_market_open_window(ts_cn) and not bool(getattr(args, "allow_open", False)):
         if not args.quiet:
@@ -2219,6 +2289,7 @@ def cmd_close(args: argparse.Namespace) -> int:
         if not args.quiet:
             console.print(f'[yellow]今天没有已确认完成的交易日，未写入；最近完成日期={trade_date}。跨日请使用历史补录。[/yellow]')
         return 0
+
     quotes, err = fetch_quotes(cfg.positions, provider=args.provider)
     snapshot = compute_snapshot(cfg, quotes)
     problems = close_quote_issues(snapshot, trade_date)
@@ -2431,12 +2502,27 @@ def cmd_close(args: argparse.Namespace) -> int:
         console.print(f"[red]写入失败：{e}[/red]")
         return 2
 
+    auto_add_msgs: List[str] = []
+    auto_add_warns: List[str] = []
+    if cfg.off_positions and not bool(getattr(args, "no_apply_off_add", False)):
+        done, warns, auto_err = apply_off_auto_adds(
+            cfg_path, off_quotes, trade_date, expected_bytes=cfg_bytes
+        )
+        auto_add_msgs = done
+        auto_add_warns = warns
+        if auto_err:
+            auto_add_warns.append(auto_err)
+
     if not written:
         if not args.quiet:
             console.print(
                 f"[yellow]当天记录已存在（trade_date={record['trade_date']}），已跳过。"
                 f"如需追加修订版本请加 --force。[/yellow]"
             )
+            for msg in auto_add_msgs:
+                console.print(f"[green]自动定投[/green] {msg}")
+            if auto_add_warns:
+                console.print('[yellow]定投提示[/yellow] ' + '; '.join(auto_add_warns))
             if kline_errors:
                 msg = "; ".join(f"{k}: {v}" for k, v in list(kline_errors.items())[:3])
                 console.print(f"[yellow]MA 回填失败（部分）：{msg}[/yellow]")
@@ -2483,6 +2569,11 @@ def cmd_close(args: argparse.Namespace) -> int:
                 f"[dim]场外估值  {off_value_label}={_f2(off_total_value)}  "
                 f"OffPnL={_fs(off_total_pnl)} ({_fp(off_total_pnl_pct)})[/dim]"
             )
+
+        for msg in auto_add_msgs:
+            console.print(f"[green]自动定投[/green] {msg}")
+        if auto_add_warns:
+            console.print('[yellow]定投提示[/yellow] ' + '; '.join(auto_add_warns))
 
         if kline_errors:
             msg = "; ".join(f"{k}: {v}" for k, v in list(kline_errors.items())[:3])
@@ -2915,6 +3006,11 @@ def cmd_brief(args: argparse.Namespace) -> int:
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
+    corrections, warnings, error = correct_pending_off_auto_adds(Path(args.config))
+    for message in corrections:
+        console.print(f'[green]定投份额校正[/green] {message}')
+    if error or warnings:
+        console.print('[yellow]定投提示[/yellow] ' + '; '.join(warnings + ([error] if error else [])))
     cfg = load_config(Path(args.config))
     cash_override = getattr(args, "cash", None)
     if cash_override is not None:
@@ -3222,7 +3318,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument(
         "--no-apply-off-add",
         action="store_true",
-        help="兼容旧参数；收盘现已始终禁止估值自动入账",
+        help="本次不新增场外定投暂记；已有待校正份额仍使用确认净值校正",
     )
     c.set_defaults(func=cmd_close)
 
